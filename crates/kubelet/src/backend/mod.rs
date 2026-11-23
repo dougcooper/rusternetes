@@ -25,6 +25,15 @@ pub trait ContainerBackend: Send + Sync {
     /// A human-readable identity of the runtime, e.g. `"Podman Engine"`.
     async fn version_identity(&self) -> Result<String>;
 
+    /// The runtime engine's own version, shaped for the Node's
+    /// `containerRuntimeVersion` (`<scheme>://<version>`, e.g.
+    /// `podman://6.1.3`). `None` when the backend cannot name one; the
+    /// kubelet then reports its own placeholder rather than inventing a
+    /// runtime that is not there.
+    async fn runtime_version(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     async fn inspect_image(&self, image: &str) -> Result<ImageInspect>;
 
     /// Pull an image, yielding progress messages.

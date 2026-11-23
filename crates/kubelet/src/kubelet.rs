@@ -57,6 +57,9 @@ pub struct Kubelet {
     /// Track recently-deleted pod names (from watch events) so orphan cleanup
     /// can skip the grace period for pods that were explicitly deleted from storage.
     recently_deleted: Arc<Mutex<HashMap<String, Option<Pod>>>>,
+    /// The backend's own runtime version (e.g. `podman://6.1.3`), read
+    /// once from the runtime and reported in every Node status after.
+    container_runtime_version: tokio::sync::OnceCell<String>,
     /// Per-pod worker signal channels. K8s uses one goroutine per pod.
     /// When a watch event arrives for a pod, we signal its channel to
     /// trigger an immediate reconciliation without a full sync_loop.
@@ -111,6 +114,7 @@ impl Kubelet {
             pod_states: Mutex::new(HashMap::new()),
             pod_sync_locks: Mutex::new(HashSet::new()),
             recently_deleted: Arc::new(Mutex::new(HashMap::new())),
+            container_runtime_version: tokio::sync::OnceCell::new(),
             pod_workers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -372,9 +376,30 @@ impl Kubelet {
         }
     }
 
+    /// The runtime's own version, for the Node's `containerRuntimeVersion`:
+    /// `<scheme>://<version>` read from the backend (Podman, Docker, ...),
+    /// resolved once and cached. A backend that cannot name itself gets a
+    /// placeholder of our own, never another runtime's name.
+    async fn container_runtime_version(&self) -> String {
+        self.container_runtime_version
+            .get_or_init(|| async {
+                match self.runtime.backend().runtime_version().await {
+                    Ok(Some(version)) => version,
+                    Ok(None) => "rusternetes://unknown".to_string(),
+                    Err(e) => {
+                        tracing::warn!("cannot read the container runtime version: {e:#}");
+                        "rusternetes://unknown".to_string()
+                    }
+                }
+            })
+            .await
+            .clone()
+    }
+
     async fn register_node(&self) -> Result<()> {
         info!("Registering node: {}", self.node_name);
 
+        let runtime_version = self.container_runtime_version().await;
         let mut node = Node::new(&self.node_name);
 
         // Set default node labels matching K8s kubelet initialNode()
@@ -434,7 +459,7 @@ impl Kubelet {
                 boot_id: format!("rusternetes-{}", self.node_name),
                 kernel_version: "6.1.0-rusternetes".to_string(),
                 os_image: "Rusternetes OS".to_string(),
-                container_runtime_version: "containerd://1.7.0".to_string(),
+                container_runtime_version: runtime_version.clone(),
                 kubelet_version: "v1.35.0-rusternetes".to_string(),
                 kube_proxy_version: "v1.35.0-rusternetes".to_string(),
                 operating_system: "linux".to_string(),
@@ -564,6 +589,7 @@ impl Kubelet {
                 ]));
             }
             // Ensure nodeInfo is populated (may have been lost during updates)
+            let runtime_version = self.container_runtime_version().await;
             if status
                 .node_info
                 .as_ref()
@@ -575,7 +601,7 @@ impl Kubelet {
                     boot_id: format!("rusternetes-{}", self.node_name),
                     kernel_version: "6.1.0-rusternetes".to_string(),
                     os_image: "Rusternetes OS".to_string(),
-                    container_runtime_version: "containerd://1.7.0".to_string(),
+                    container_runtime_version: runtime_version.clone(),
                     kubelet_version: "v1.35.0-rusternetes".to_string(),
                     kube_proxy_version: "v1.35.0-rusternetes".to_string(),
                     operating_system: "linux".to_string(),

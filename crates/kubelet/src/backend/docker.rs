@@ -62,6 +62,33 @@ impl ContainerBackend for DockerBackend {
             .join(" "))
     }
 
+    async fn runtime_version(&self) -> Result<Option<String>> {
+        let version = self.docker.version().await?;
+        // The engine component carries both the product name ("Podman
+        // Engine", "Docker Engine - Community") and the version the node
+        // really runs. Podman's API answers the same shape as Docker's.
+        let engine = version
+            .components
+            .iter()
+            .flatten()
+            .find(|component| component.name.to_lowercase().contains("engine"));
+        let Some(engine) = engine else {
+            return Ok(None);
+        };
+        let name = engine.name.to_lowercase();
+        let scheme = if name.contains("podman") {
+            "podman"
+        } else if name.contains("docker") {
+            "docker"
+        } else {
+            "docker"
+        };
+        if engine.version.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!("{scheme}://{}", engine.version)))
+    }
+
     async fn inspect_image(&self, image: &str) -> Result<ImageInspect> {
         let info = self.docker.inspect_image(image).await?;
         Ok(ImageInspect {
