@@ -7938,9 +7938,11 @@ impl ContainerRuntime {
                 }
             }
 
-            // If the pod has no running containers, remove the last dead one too
-            // and clean up the pause container (orphaned sandbox)
-            if !pods_with_running.contains(&pod_name) {
+            // A pod that still exists keeps its last dead container (and its
+            // sandbox) for log access: a `restartPolicy: Never` pod that failed
+            // must stay readable through the logs endpoint until the pod itself
+            // is deleted. Only a pod that is GONE loses both.
+            if !pods_with_running.contains(&pod_name) && !existing_pods.contains(&pod_name) {
                 for (container_id, _) in exited.iter().take(1) {
                     let opts = RemoveContainerOptions { force: true };
                     if self
