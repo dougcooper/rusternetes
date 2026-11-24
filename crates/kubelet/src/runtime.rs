@@ -6652,9 +6652,12 @@ impl ContainerRuntime {
         &self,
         container_name: &str,
         exec: &ExecAction,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<bool> {
         debug!("Exec probe: {:?}", exec.command);
+        // The probe's timeout covers the whole exec: a command that never
+        // closes its output would otherwise hold the probe forever.
+        let deadline = tokio::time::Instant::now() + timeout;
 
         let exec_config = CreateExecOptions {
             cmd: Some(exec.command.clone()),
@@ -6670,13 +6673,25 @@ impl ContainerRuntime {
 
         let start_result = self.backend.start_exec(&exec_id).await?;
 
-        match start_result {
-            StartExecResults::Attached { mut output, .. } => while output.next().await.is_some() {},
-            StartExecResults::Detached => {}
+        if let StartExecResults::Attached { mut output, .. } = start_result {
+            let drained =
+                tokio::time::timeout_at(deadline, async { while output.next().await.is_some() {} })
+                    .await;
+            if drained.is_err() {
+                debug!("Exec probe timed out after {timeout:?}: {:?}", exec.command);
+                return Ok(false);
+            }
         }
 
-        // Get exec inspect to check exit code
-        let inspect = self.backend.inspect_exec(&exec_id).await?;
+        // The backend records the exit in a task of its own once the process
+        // is reaped, which can be after its output has been drained: reading
+        // the status once here makes a probe flap NotReady when the race is
+        // lost. Wait for the exit, bounded by the probe's own timeout.
+        let mut inspect = self.backend.inspect_exec(&exec_id).await?;
+        while inspect.exit_code.is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            inspect = self.backend.inspect_exec(&exec_id).await?;
+        }
         let exit_code = inspect.exit_code.unwrap_or(1);
 
         Ok(exit_code == 0)
