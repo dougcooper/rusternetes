@@ -183,9 +183,12 @@ impl<S: Storage + 'static> PVBinderController<S> {
                 pv.spec.access_modes,
                 pv.spec.claim_ref.is_some());
 
-            // Skip if PV is already bound
-            if pv.spec.claim_ref.is_some() {
-                continue;
+            // Skip a PV bound or reserved for another claim; one reserved for
+            // this claim (a provisioned volume) is the one to bind.
+            if let Some(claim) = &pv.spec.claim_ref {
+                if claim.uid.as_deref() != Some(pvc.metadata.uid.as_str()) {
+                    continue;
+                }
             }
 
             // Check if PV matches PVC requirements

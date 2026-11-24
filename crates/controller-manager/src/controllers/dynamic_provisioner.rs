@@ -110,6 +110,8 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
                     }
                 }
                 Err(_) => {
+                    // The claim is gone: release what was provisioned for it.
+                    self.reclaim_released().await;
                     queue.forget(&key).await;
                 }
             }
@@ -118,6 +120,7 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
     }
 
     async fn enqueue_all(&self, queue: &WorkQueue) {
+        self.reclaim_released().await;
         match self
             .storage
             .list::<PersistentVolumeClaim>("/registry/persistentvolumeclaims/")
@@ -198,8 +201,9 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
             return Ok(());
         }
 
-        // Check if a PV already exists for this PVC (in case we're retrying)
-        let pv_name = format!("pvc-{}-{}", namespace, pvc_name);
+        // Named after the claim's UID, as Kubernetes does: a claim deleted and
+        // created again under the same name gets a new, empty volume.
+        let pv_name = format!("pvc-{}", pvc.metadata.uid);
         let pv_key = build_key("persistentvolumes", None, &pv_name);
 
         if let Ok(_existing_pv) = self.storage.get::<PersistentVolume>(&pv_key).await {
@@ -227,6 +231,67 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
         );
 
         Ok(())
+    }
+
+    /// Delete the volumes this provisioner made whose claim no longer exists
+    /// and whose reclaim policy is `Delete`: the directory, then the PV.
+    async fn reclaim_released(&self) {
+        let pvs: Vec<PersistentVolume> =
+            match self.storage.list("/registry/persistentvolumes/").await {
+                Ok(pvs) => pvs,
+                Err(e) => {
+                    error!("Failed to list persistentvolumes for reclaim: {}", e);
+                    return;
+                }
+            };
+        for pv in pvs {
+            let provisioned_here = pv
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("pv.kubernetes.io/provisioned-by"))
+                .is_some_and(|p| self.is_provisioner_supported(p));
+            let deletes = matches!(
+                pv.spec.persistent_volume_reclaim_policy,
+                Some(PersistentVolumeReclaimPolicy::Delete)
+            );
+            let (Some(claim), Some(host_path)) = (&pv.spec.claim_ref, &pv.spec.host_path) else {
+                continue;
+            };
+            if !provisioned_here || !deletes {
+                continue;
+            }
+            let claim_key = build_key(
+                "persistentvolumeclaims",
+                claim.namespace.as_deref(),
+                claim.name.as_deref().unwrap_or_default(),
+            );
+            match self.storage.get::<PersistentVolumeClaim>(&claim_key).await {
+                Ok(current) if Some(&current.metadata.uid) == claim.uid.as_ref() => continue,
+                Ok(_) | Err(rusternetes_common::Error::NotFound(_)) => {}
+                Err(e) => {
+                    warn!("Cannot check the claim of PV {}: {}", pv.metadata.name, e);
+                    continue;
+                }
+            }
+            match tokio::fs::remove_dir_all(&host_path.path).await {
+                Ok(()) => {}
+                // Another host's path (a split control plane) or already gone.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!(
+                        "Cannot delete {} of released PV {}: {}",
+                        host_path.path, pv.metadata.name, e
+                    );
+                    continue;
+                }
+            }
+            let pv_key = build_key("persistentvolumes", None, &pv.metadata.name);
+            match self.storage.delete(&pv_key).await {
+                Ok(()) => info!("Deleted released PV {}", pv.metadata.name),
+                Err(e) => warn!("Cannot delete released PV {}: {}", pv.metadata.name, e),
+            }
+        }
     }
 
     fn is_provisioner_supported(&self, provisioner: &str) -> bool {
@@ -356,7 +421,19 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
                 mount_options: None,
                 volume_mode: pvc.spec.volume_mode.clone(),
                 node_affinity: None,
-                claim_ref: None, // Will be bound by the PV binder controller
+                // Reserved for this claim: the binder completes the binding,
+                // and no other claim can take the volume first.
+                claim_ref: Some(
+                    rusternetes_common::resources::service_account::ObjectReference {
+                        kind: Some("PersistentVolumeClaim".to_string()),
+                        namespace: Some(namespace.to_string()),
+                        name: Some(pvc.metadata.name.clone()),
+                        uid: Some(pvc.metadata.uid.clone()),
+                        api_version: Some("v1".to_string()),
+                        resource_version: None,
+                        field_path: None,
+                    },
+                ),
                 volume_attributes_class_name: None,
             },
             status: Some(PersistentVolumeStatus {
