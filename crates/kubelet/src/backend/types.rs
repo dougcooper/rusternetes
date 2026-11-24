@@ -222,6 +222,7 @@ pub struct ContainerSummary {
     /// `"created"`, `"running"`, `"exited"`, ...
     pub state: Option<String>,
     pub host_config: Option<InspectHostConfig>,
+    pub labels: Option<HashMap<String, String>>,
 }
 
 /// Result of [`ContainerBackend::inspect_image`](super::ContainerBackend::inspect_image).

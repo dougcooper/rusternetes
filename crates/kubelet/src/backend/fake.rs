@@ -59,6 +59,15 @@ impl FakeBackend {
         );
     }
 
+    /// Add a container labelled as belonging to the pod with `pod_uid`.
+    pub fn add_for_pod(&self, name: &str, state: &'static str, pod_uid: &str) {
+        self.add(name, state, 1);
+        let mut st = self.state.lock().unwrap();
+        st.containers.get_mut(name).unwrap().config.labels = Some(std::collections::HashMap::from(
+            [("io.kubernetes.pod.uid".to_string(), pod_uid.to_string())],
+        ));
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.state
             .lock()
@@ -185,6 +194,7 @@ impl ContainerBackend for FakeBackend {
                         .as_ref()
                         .and_then(|h| h.network_mode.clone()),
                 }),
+                labels: c.config.labels.clone(),
             })
             .collect())
     }

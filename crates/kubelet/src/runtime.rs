@@ -24,6 +24,18 @@ use crate::cni::CniRuntime;
 /// Label on a pod's pause container naming the pod instance it serves.
 const POD_UID_LABEL: &str = "io.kubernetes.pod.uid";
 
+/// Whether a container belongs to the pod with `uid`. Containers are named
+/// after the pod, so a pod deleted and re-created under the same name finds
+/// the old pod's containers too; the UID label tells them apart. A container
+/// without the label predates it and is taken to belong.
+fn of_pod(container: &crate::backend::ContainerSummary, uid: &str) -> bool {
+    container
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(POD_UID_LABEL))
+        .is_none_or(|label| label == uid)
+}
+
 /// Wrapper for pre-encoded protobuf bytes (gRPC health check request).
 #[derive(Clone, Debug, Default)]
 struct EncodedBytes(Vec<u8>);
@@ -616,12 +628,33 @@ impl ContainerRuntime {
         // Guard: if the pod's containers are already running, skip the start.
         // This prevents duplicate container creation when sync_pod is called
         // multiple times in rapid succession (e.g., watch feedback loops).
-        if self.is_pod_running(pod_name).await.unwrap_or(false) {
+        if self
+            .is_pod_running(pod_name, &pod.metadata.uid)
+            .await
+            .unwrap_or(false)
+        {
             debug!(
                 "Pod {}/{} containers already running, skipping start",
                 namespace, pod_name
             );
             return Ok(());
+        }
+
+        // An earlier pod of the same name that is still inside its grace
+        // period holds the container names this pod needs: wait for it.
+        let mut filters = HashMap::new();
+        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
+        let earlier = self
+            .backend
+            .list_containers(ListContainersOptions {
+                all: false,
+                filters,
+            })
+            .await?
+            .into_iter()
+            .any(|c| !of_pod(&c, &pod.metadata.uid));
+        if earlier {
+            anyhow::bail!("an earlier pod named {namespace}/{pod_name} is still stopping");
         }
 
         info!("Starting pod: {}/{}", namespace, pod_name);
@@ -4656,6 +4689,10 @@ impl ContainerRuntime {
                 // App containers share namespaces via ipc_mode/pid_mode above.
                 ..Default::default()
             }),
+            labels: Some(HashMap::from([(
+                POD_UID_LABEL.to_string(),
+                pod.metadata.uid.clone(),
+            )])),
             ..Default::default()
         };
 
@@ -5305,7 +5342,7 @@ impl ContainerRuntime {
     }
 
     /// Check if a pod's containers are running
-    pub async fn is_pod_running(&self, pod_name: &str) -> Result<bool> {
+    pub async fn is_pod_running(&self, pod_name: &str, pod_uid: &str) -> Result<bool> {
         let mut filters = HashMap::new();
         filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
 
@@ -5319,7 +5356,7 @@ impl ContainerRuntime {
         // Just the pause container running doesn't count — the app containers may have
         // failed to start (e.g., CreateContainerConfigError from subpath validation).
         let pause_suffix = format!("{}_pause", pod_name);
-        let has_app_container = containers.iter().any(|c| {
+        let has_app_container = containers.iter().filter(|c| of_pod(c, pod_uid)).any(|c| {
             c.names
                 .as_ref()
                 .map(|names| names.iter().any(|n| !n.contains(&pause_suffix)))
@@ -5358,17 +5395,20 @@ impl ContainerRuntime {
             .unwrap_or_default();
         let pause_name = format!("{}_pause", pod_name);
 
-        containers.iter().any(|c| {
-            c.names
-                .as_ref()
-                .map(|names| {
-                    names.iter().any(|n| {
-                        let clean = n.trim_start_matches('/');
-                        clean != pause_name && !init_names.iter().any(|init| clean == init)
+        containers
+            .iter()
+            .filter(|c| of_pod(c, &pod.metadata.uid))
+            .any(|c| {
+                c.names
+                    .as_ref()
+                    .map(|names| {
+                        names.iter().any(|n| {
+                            let clean = n.trim_start_matches('/');
+                            clean != pause_name && !init_names.iter().any(|init| clean == init)
+                        })
                     })
-                })
-                .unwrap_or(false)
-        })
+                    .unwrap_or(false)
+            })
     }
 
     /// Get detailed status of init containers by inspecting actual Docker container state.
@@ -7117,7 +7157,15 @@ impl ContainerRuntime {
 
         let options = ListContainersOptions { all: true, filters };
 
-        let containers = self.backend.list_containers(options).await?;
+        // Only this pod's containers: a pod re-created under the same name
+        // may already be running its own.
+        let containers: Vec<_> = self
+            .backend
+            .list_containers(options)
+            .await?
+            .into_iter()
+            .filter(|c| of_pod(c, &pod.metadata.uid))
+            .collect();
 
         // First pass: execute preStop hooks on all running containers.
         // We must run ALL preStop hooks before stopping ANY containers, because
@@ -11815,10 +11863,45 @@ mod backend_tests {
         backend.add("web_pause", "running", 1);
         backend.add("web_app", "exited", 1);
         let (runtime, _v) = runtime_with(backend.clone()).await;
-        assert!(!runtime.is_pod_running("web").await.unwrap());
+        assert!(!runtime.is_pod_running("web", "").await.unwrap());
 
         backend.add("web_app", "running", 2);
-        assert!(runtime.is_pod_running("web").await.unwrap());
+        assert!(runtime.is_pod_running("web", "").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn containers_of_an_earlier_pod_of_the_same_name_are_not_this_pods() {
+        let backend = Arc::new(FakeBackend::new("fake"));
+        backend.add_for_pod("web_pause", "running", "old");
+        backend.add_for_pod("web_app", "running", "old");
+        let (runtime, _v) = runtime_with(backend.clone()).await;
+        assert!(runtime.is_pod_running("web", "old").await.unwrap());
+        assert!(!runtime.is_pod_running("web", "new").await.unwrap());
+
+        let mut pod: rusternetes_common::resources::Pod =
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "web", "namespace": "default", "uid": "new"},
+                "spec": {"containers": [{"name": "app", "image": "busybox"}]}
+            }))
+            .unwrap();
+        runtime.stop_pod_for(&pod, 0).await.unwrap();
+        assert!(
+            !backend.calls().iter().any(|c| c.starts_with("stop ")),
+            "{:?}",
+            backend.calls()
+        );
+        let err = runtime.start_pod(&pod).await.unwrap_err();
+        assert!(err.to_string().contains("still stopping"), "{err}");
+
+        pod.metadata.uid = "old".to_string();
+        runtime.stop_pod_for(&pod, 0).await.unwrap();
+        assert!(
+            backend.calls().iter().any(|c| c == "stop web_app"),
+            "{:?}",
+            backend.calls()
+        );
     }
 
     #[tokio::test]

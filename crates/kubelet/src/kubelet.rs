@@ -1601,7 +1601,12 @@ impl Kubelet {
                             }
                             let _ = self.storage.update(&key, &failed_pod).await;
                             // Stop the pod
-                            if self.runtime.is_pod_running(pod_name).await.unwrap_or(false) {
+                            if self
+                                .runtime
+                                .is_pod_running(pod_name, &pod.metadata.uid)
+                                .await
+                                .unwrap_or(false)
+                            {
                                 let _ = self.runtime.stop_pod_with_grace_period(pod_name, 0).await;
                             }
                             return Ok(());
@@ -1621,7 +1626,7 @@ impl Kubelet {
         );
         let is_running = match tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            self.runtime.is_pod_running(pod_name),
+            self.runtime.is_pod_running(pod_name, &pod.metadata.uid),
         )
         .await
         {
@@ -2044,9 +2049,10 @@ impl Kubelet {
                                 || (err_msg.contains("PersistentVolumeClaim")
                                     && (err_msg.contains("not found in namespace")
                                         || err_msg.contains("is not bound")))
+                                || err_msg.contains("is still stopping")
                             {
                                 warn!(
-                                    "Pod {}/{} waiting for volume (will retry): {}",
+                                    "Pod {}/{} waiting to start (will retry): {}",
                                     namespace, pod_name, err_msg
                                 );
                                 let key = build_key("pods", Some(namespace), pod_name);
