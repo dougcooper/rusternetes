@@ -320,13 +320,52 @@ pub async fn delete_pvc(
     }
 }
 
-// Use the macro to create a PATCH handler
-crate::patch_handler_namespaced!(
-    patch_pvc,
-    PersistentVolumeClaim,
-    "persistentvolumeclaims",
-    ""
-);
+/// PATCH, including server-side apply, which creates a claim that does not
+/// exist yet without going through `create_pvc`.
+///
+/// An unbound claim left without a class gets the default one afterwards, as
+/// Kubernetes' retroactive default StorageClass assignment does: otherwise a
+/// claim created by apply would never be provisioned.
+pub async fn patch_pvc(
+    state: State<Arc<ApiServerState>>,
+    auth_ctx: Extension<AuthContext>,
+    path: Path<(String, String)>,
+    query: Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<PersistentVolumeClaim>> {
+    let (namespace, name) = path.0.clone();
+    let Json(mut pvc) =
+        crate::handlers::generic_patch::patch_namespaced_resource::<PersistentVolumeClaim>(
+            state.clone(),
+            auth_ctx,
+            path,
+            query,
+            headers,
+            body,
+            "persistentvolumeclaims",
+            "",
+        )
+        .await?;
+
+    if pvc.spec.storage_class_name.is_none() && pvc.spec.volume_name.is_none() {
+        if let Err(e) = crate::admission::set_default_storage_class(&state.storage, &mut pvc).await
+        {
+            tracing::warn!(
+                "Error applying DefaultStorageClass admission for PVC {}/{}: {}",
+                namespace,
+                name,
+                e
+            );
+        }
+        if pvc.spec.storage_class_name.is_some() {
+            let key = build_key("persistentvolumeclaims", Some(&namespace), &name);
+            pvc = state.storage.update(&key, &pvc).await?;
+        }
+    }
+
+    Ok(Json(pvc))
+}
 
 pub async fn deletecollection_persistentvolumeclaims(
     State(state): State<Arc<ApiServerState>>,

@@ -24,6 +24,35 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
 
+/// Give an object that an apply creates what a create would give it.
+///
+/// Apply to an object that does not exist creates it, but the applied
+/// configuration carries no identity: without this the object is stored with
+/// an empty UID and no creation time, and everything keyed on its UID (owner
+/// references, provisioned volumes) treats it as nobody.
+fn fill_created_identity(object: &mut serde_json::Value, namespace: Option<&str>) {
+    let Some(metadata) = object.get_mut("metadata").and_then(|m| m.as_object_mut()) else {
+        return;
+    };
+    let unset = |value: Option<&serde_json::Value>| {
+        value.is_none_or(|v| v.is_null() || v.as_str() == Some(""))
+    };
+    if unset(metadata.get("uid")) {
+        metadata.insert("uid".into(), uuid::Uuid::new_v4().to_string().into());
+    }
+    if unset(metadata.get("creationTimestamp")) {
+        metadata.insert(
+            "creationTimestamp".into(),
+            chrono::Utc::now()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                .into(),
+        );
+    }
+    if let Some(namespace) = namespace {
+        metadata.insert("namespace".into(), namespace.into());
+    }
+}
+
 /// Generic PATCH handler for namespaced resources
 ///
 /// # Type Parameters
@@ -138,6 +167,10 @@ where
                                 );
                             }
                         }
+                    }
+
+                    if current_json.is_none() {
+                        fill_created_identity(&mut applied_json, Some(&namespace));
                     }
 
                     // Convert to resource type
@@ -459,6 +492,10 @@ where
                         }
                     }
 
+                    if current_json.is_none() {
+                        fill_created_identity(&mut applied_json, None);
+                    }
+
                     // Convert to resource type
                     let applied_resource: T =
                         serde_json::from_value(applied_json).map_err(|e| {
@@ -644,4 +681,31 @@ macro_rules! patch_handler_cluster {
             .await
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fill_created_identity;
+    use serde_json::json;
+
+    #[test]
+    fn an_object_created_by_apply_gets_an_identity() {
+        let mut object = json!({"metadata": {"name": "claim", "uid": ""}});
+        fill_created_identity(&mut object, Some("ns"));
+        let metadata = &object["metadata"];
+        assert!(uuid::Uuid::parse_str(metadata["uid"].as_str().unwrap()).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(
+            metadata["creationTimestamp"].as_str().unwrap()
+        )
+        .is_ok());
+        assert_eq!(metadata["namespace"], "ns");
+    }
+
+    #[test]
+    fn an_identity_that_is_already_there_is_kept() {
+        let mut object = json!({"metadata": {"name": "node", "uid": "kept"}});
+        fill_created_identity(&mut object, None);
+        assert_eq!(object["metadata"]["uid"], "kept");
+        assert!(object["metadata"].get("namespace").is_none());
+    }
 }
