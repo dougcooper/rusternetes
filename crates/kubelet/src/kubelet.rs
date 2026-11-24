@@ -1050,7 +1050,35 @@ impl Kubelet {
         };
         for running_pod_name in &running_pods {
             if existing_pod_names.contains(running_pod_name) {
-                continue; // Pod exists in etcd — not an orphan
+                // A pod of this name exists, but it may be a re-created one
+                // while the earlier pod's containers still run. Read the pods
+                // after listing the containers: a container's pod is then
+                // always in the list.
+                let containers = self
+                    .runtime
+                    .running_containers_by_uid(running_pod_name)
+                    .await;
+                if containers.is_empty() {
+                    continue;
+                }
+                let Ok(fresh_pods) = self.storage.list::<Pod>("/registry/pods/").await else {
+                    continue;
+                };
+                let earlier: Vec<String> = containers
+                    .into_iter()
+                    .filter(|(_, uid)| {
+                        !fresh_pods
+                            .iter()
+                            .any(|p| p.metadata.name == *running_pod_name && p.metadata.uid == *uid)
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
+                if !earlier.is_empty() {
+                    self.runtime
+                        .stop_earlier_pod(running_pod_name, earlier)
+                        .await;
+                }
+                continue;
             }
             if known_pod_names.contains(running_pod_name) {
                 continue; // Pod worker is still tracking this pod

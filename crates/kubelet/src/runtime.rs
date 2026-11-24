@@ -7357,7 +7357,16 @@ impl ContainerRuntime {
         // pods that exist in etcd. If a pod is deleted from etcd before
         // TerminatedPod runs, volumes would never be cleaned. So we clean
         // here to ensure volumes are always cleaned when containers stop.
-        self.cleanup_pod_volumes(pod_name).await?;
+        // The volume directory is named for the pod, so leave it while a pod
+        // of the same name and another UID still runs from it.
+        let shared = self
+            .running_containers_by_uid(pod_name)
+            .await
+            .iter()
+            .any(|(_, uid)| *uid != pod.metadata.uid);
+        if !shared {
+            self.cleanup_pod_volumes(pod_name).await?;
+        }
 
         Ok(())
     }
@@ -8079,6 +8088,55 @@ impl ContainerRuntime {
         }
 
         Ok(pod_names.into_iter().collect())
+    }
+
+    /// The running containers named for `pod_name`, with the UID of the pod
+    /// each was started for. Containers without the label are left out.
+    pub async fn running_containers_by_uid(&self, pod_name: &str) -> Vec<(String, String)> {
+        let prefix = format!("{}_", pod_name);
+        let options = ListContainersOptions {
+            all: false,
+            filters: HashMap::from([("name".to_string(), vec![prefix.clone()])]),
+        };
+        let Ok(containers) = self.backend.list_containers(options).await else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for container in containers {
+            let Some(uid) = container
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(POD_UID_LABEL))
+                .cloned()
+            else {
+                continue;
+            };
+            for name in container.names.iter().flatten() {
+                let name = name.trim_start_matches('/');
+                if name.starts_with(&prefix) {
+                    found.push((name.to_string(), uid.clone()));
+                }
+            }
+        }
+        found
+    }
+
+    /// Stop the containers of an earlier pod: one deleted and re-created
+    /// under the same name while the kubelet was busy, so no terminating sync
+    /// ever saw it. Its containers keep the new pod from starting.
+    pub async fn stop_earlier_pod(&self, pod_name: &str, mut names: Vec<String>) {
+        // The pause container goes last: the network namespace dies with it.
+        names.sort_by_key(|name| name.ends_with("_pause"));
+        for name in names {
+            info!("Stopping container {} of an earlier pod {}", name, pod_name);
+            if let Err(e) = self
+                .backend
+                .stop_container(&name, StopContainerOptions { t: 1 })
+                .await
+            {
+                warn!("Failed to stop container {}: {}", name, e);
+            }
+        }
     }
 
     /// Get the age of a pod's pause container (time since creation).
@@ -11902,6 +11960,48 @@ mod backend_tests {
             "{:?}",
             backend.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn an_earlier_pods_containers_are_found_and_stopped_pause_last() {
+        let backend = Arc::new(FakeBackend::new("fake"));
+        backend.add_for_pod("web_pause", "running", "old");
+        backend.add_for_pod("web_app", "running", "old");
+        backend.add_for_pod("webby_app", "running", "other");
+        let (runtime, volumes) = runtime_with(backend.clone()).await;
+        let pod_volumes = volumes.path().join("web");
+        std::fs::create_dir_all(&pod_volumes).unwrap();
+
+        let mut found = runtime.running_containers_by_uid("web").await;
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("web_app".to_string(), "old".to_string()),
+                ("web_pause".to_string(), "old".to_string()),
+            ]
+        );
+
+        // A re-created pod that never started leaves the earlier pod's volumes.
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default", "uid": "new"},
+            "spec": {"containers": [{"name": "app", "image": "busybox"}]}
+        }))
+        .unwrap();
+        runtime.stop_pod_for(&pod, 0).await.unwrap();
+        assert!(pod_volumes.exists());
+
+        runtime
+            .stop_earlier_pod("web", found.into_iter().map(|(name, _)| name).collect())
+            .await;
+        let stops: Vec<String> = backend
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("stop "))
+            .collect();
+        assert_eq!(stops, vec!["stop web_app", "stop web_pause"]);
     }
 
     #[tokio::test]
