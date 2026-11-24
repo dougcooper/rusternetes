@@ -2039,8 +2039,11 @@ impl Kubelet {
                             // The pod worker retries on the next sync cycle.
                             // K8s ref: pkg/kubelet/kubelet.go:2204 — WaitForAttachAndMount
                             //          pkg/kubelet/kubelet_pods.go:2496 — defaultWaitingState
-                            if err_msg.contains("not found in namespace")
-                                && (err_msg.contains("Secret") || err_msg.contains("ConfigMap"))
+                            if (err_msg.contains("not found in namespace")
+                                && (err_msg.contains("Secret") || err_msg.contains("ConfigMap")))
+                                || (err_msg.contains("PersistentVolumeClaim")
+                                    && (err_msg.contains("not found in namespace")
+                                        || err_msg.contains("is not bound")))
                             {
                                 warn!(
                                     "Pod {}/{} waiting for volume (will retry): {}",
@@ -2048,6 +2051,11 @@ impl Kubelet {
                                 );
                                 let key = build_key("pods", Some(namespace), pod_name);
                                 if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+                                    // Writing the pod fires a watch event that syncs it
+                                    // again: write only once, or the wait becomes a busy loop.
+                                    if Self::waiting_for_volumes(&p) {
+                                        return Ok(());
+                                    }
                                     // Set container statuses to Waiting{ContainerCreating}
                                     let container_statuses: Vec<ContainerStatus> = p
                                         .spec
@@ -3726,6 +3734,25 @@ impl Kubelet {
                 observed_generation: None,
             },
         ]
+    }
+
+    /// Whether the stored pod already says it is Pending with every container
+    /// waiting in ContainerCreating.
+    fn waiting_for_volumes(pod: &Pod) -> bool {
+        let Some(status) = &pod.status else {
+            return false;
+        };
+        status.phase == Some(Phase::Pending)
+            && status.container_statuses.as_ref().is_some_and(|statuses| {
+                !statuses.is_empty()
+                    && statuses.iter().all(|s| {
+                        matches!(
+                            &s.state,
+                            Some(ContainerState::Waiting { reason: Some(r), .. })
+                                if r == "ContainerCreating"
+                        )
+                    })
+            })
     }
 
     fn not_ready_pod_conditions() -> Vec<PodCondition> {
