@@ -132,6 +132,7 @@ pub struct ContainerConfig {
     /// `"uid"` or `"uid:gid"`.
     pub user: Option<String>,
     pub hostname: Option<String>,
+    pub labels: Option<HashMap<String, String>>,
     /// `"<port>/<proto>"` keys.
     pub exposed_ports: Option<HashMap<String, HashMap<(), ()>>>,
     pub host_config: Option<HostConfig>,
@@ -192,6 +193,7 @@ pub struct ImageConfig {
     pub env: Option<Vec<String>>,
     pub user: Option<String>,
     pub working_dir: Option<String>,
+    pub labels: Option<HashMap<String, String>>,
 }
 
 /// Result of [`ContainerBackend::inspect_container`](super::ContainerBackend::inspect_container).

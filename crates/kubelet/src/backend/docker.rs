@@ -325,6 +325,7 @@ fn image_config(c: bm::ContainerConfig) -> ImageConfig {
         env: c.env,
         user: c.user,
         working_dir: c.working_dir,
+        labels: c.labels,
     }
 }
 
@@ -377,6 +378,7 @@ fn to_bollard_config(c: ContainerConfig, relabel: bool) -> bc::Config<String> {
         working_dir: c.working_dir,
         user: c.user,
         hostname: c.hostname,
+        labels: c.labels,
         exposed_ports: c.exposed_ports,
         host_config: c.host_config.map(|h| bm::HostConfig {
             // SELinux hosts need the shared label on the kubelet's own bind

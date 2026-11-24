@@ -1,7 +1,7 @@
 use crate::backend::{
-    ContainerBackend, ContainerConfig, ContainerStateStatus, CreateExecOptions, DockerBackend,
-    HostConfig, ListContainersOptions, LogsOptions, Mount, NetworkSettings, PortBinding,
-    RemoveContainerOptions, StartExecResults, StatsOptions, StopContainerOptions,
+    ContainerBackend, ContainerConfig, ContainerInspect, ContainerStateStatus, CreateExecOptions,
+    DockerBackend, HostConfig, ListContainersOptions, LogsOptions, Mount, NetworkSettings,
+    PortBinding, RemoveContainerOptions, StartExecResults, StatsOptions, StopContainerOptions,
     UpdateContainerOptions,
 };
 use anyhow::{Context, Result};
@@ -20,6 +20,9 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::cni::CniRuntime;
+
+/// Label on a pod's pause container naming the pod instance it serves.
+const POD_UID_LABEL: &str = "io.kubernetes.pod.uid";
 
 /// Wrapper for pre-encoded protobuf bytes (gRPC health check request).
 #[derive(Clone, Debug, Default)]
@@ -1448,7 +1451,23 @@ impl ContainerRuntime {
                 sysctls: sysctls_map,
                 ..Default::default()
             }),
+            labels: Some(HashMap::from([(
+                POD_UID_LABEL.to_string(),
+                pod.metadata.uid.clone(),
+            )])),
             ..Default::default()
+        };
+
+        // A running pause container of this same pod (a retried start) is
+        // ADOPTED rather than recreated, so the pod keeps its network. One
+        // left by an earlier pod of the same name is stale and replaced.
+        let mut adopted = false;
+        let same_pod = |info: &ContainerInspect| {
+            info.config
+                .as_ref()
+                .and_then(|c| c.labels.as_ref())
+                .and_then(|l| l.get(POD_UID_LABEL))
+                == Some(&pod.metadata.uid)
         };
 
         // Create pause container, handling 409 Conflict by removing and retrying
@@ -1464,82 +1483,148 @@ impl ContainerRuntime {
                     || err_str.contains("Conflict")
                     || err_str.contains("already in use")
                 {
-                    warn!(
-                        "Pause container {} already exists, removing and retrying",
-                        pause_name
-                    );
-                    // Remove dependent containers first (required for Podman which
-                    // refuses to remove a container that has dependents).
-                    if let Ok(containers) = self
-                        .backend
-                        .list_containers(ListContainersOptions {
-                            all: true,
-                            ..Default::default()
-                        })
-                        .await
-                    {
-                        let network_mode_key = format!("container:{}", pause_name);
-                        for c in &containers {
-                            let is_dependent = c
-                                .host_config
-                                .as_ref()
-                                .and_then(|hc| hc.network_mode.as_deref())
-                                .map(|nm| nm == network_mode_key)
-                                .unwrap_or(false);
-                            if is_dependent {
-                                if let Some(id) = &c.id {
-                                    let _ = self
-                                        .backend
-                                        .stop_container(id, StopContainerOptions { t: 0 })
-                                        .await;
-                                    let _ = self
-                                        .backend
-                                        .remove_container(
-                                            id,
-                                            RemoveContainerOptions { force: true },
-                                        )
-                                        .await;
+                    if let Ok(info) = self.backend.inspect_container(&pause_name).await {
+                        if same_pod(&info)
+                            && info.state.as_ref().and_then(|s| s.running).unwrap_or(false)
+                        {
+                            info!(
+                                "Reusing existing pause container {} (already running) for pod {}",
+                                pause_name, pod_name
+                            );
+                            adopted = true;
+                        }
+                    }
+                    if adopted {
+                        // The sandbox already serves this pod name; nothing
+                        // to remove and nothing to start.
+                    } else {
+                        warn!(
+                            "Pause container {} already exists, removing and retrying",
+                            pause_name
+                        );
+                        // Remove dependent containers first (required for Podman which
+                        // refuses to remove a container that has dependents).
+                        if let Ok(containers) = self
+                            .backend
+                            .list_containers(ListContainersOptions {
+                                all: true,
+                                ..Default::default()
+                            })
+                            .await
+                        {
+                            let network_mode_key = format!("container:{}", pause_name);
+                            // Every container of this pod's name is stale here:
+                            // the sandbox is being created, so nothing of the
+                            // new instance can exist yet. A runtime that omits
+                            // `host_config` from its list (Podman) would
+                            // otherwise leave the dependents behind and keep
+                            // refusing the sandbox's name.
+                            let pod_prefix = format!("{}_", pod_name);
+                            for c in &containers {
+                                let is_dependent = c
+                                    .host_config
+                                    .as_ref()
+                                    .and_then(|hc| hc.network_mode.as_deref())
+                                    .map(|nm| nm == network_mode_key)
+                                    .unwrap_or(false)
+                                    || c.names.iter().flatten().any(|n| {
+                                        n.trim_start_matches('/').starts_with(&pod_prefix)
+                                    });
+                                if is_dependent {
+                                    if let Some(id) = &c.id {
+                                        let _ = self
+                                            .backend
+                                            .stop_container(id, StopContainerOptions { t: 0 })
+                                            .await;
+                                        let _ = self
+                                            .backend
+                                            .remove_container(
+                                                id,
+                                                RemoveContainerOptions { force: true },
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                        // Force stop the pause container, then remove.
+                        let _ = self
+                            .backend
+                            .stop_container(&pause_name, StopContainerOptions { t: 0 })
+                            .await;
+                        match self
+                            .backend
+                            .remove_container(&pause_name, RemoveContainerOptions { force: true })
+                            .await
+                        {
+                            Ok(_) => {
+                                // Wait briefly for the runtime to release the container name
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                            Err(rm_err) => {
+                                warn!(
+                                    "Failed to remove pause container {}: {}",
+                                    pause_name, rm_err
+                                );
+                                // Try waiting longer — runtime may still be processing
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                            }
+                        }
+                        // The runtime can hold the released name for a moment
+                        // longer than the removal returns (Podman releases it
+                        // asynchronously); retry before giving up on the pod.
+                        let mut last = None;
+                        for attempt in 0..8 {
+                            match self
+                                .backend
+                                .create_container(&pause_name, config.clone())
+                                .await
+                            {
+                                Ok(_) => {
+                                    last = None;
+                                    break;
+                                }
+                                Err(e) => {
+                                    last = Some(e);
+                                    tokio::time::sleep(std::time::Duration::from_millis(
+                                        250 * (attempt + 1) as u64,
+                                    ))
+                                    .await;
+                                }
+                            }
+                        }
+                        if let Some(e) = last {
+                            // The runtime still holds the name: reuse the
+                            // container that owns it if it is this pod's,
+                            // rather than failing the pod.
+                            match self.backend.inspect_container(&pause_name).await {
+                                Ok(info) if same_pod(&info) => {
+                                    warn!(
+                                        "Reusing the existing pause container {} after the cleanup failed: {}",
+                                        pause_name, e
+                                    );
+                                    let _ = self.backend.start_container(&pause_name).await;
+                                    adopted = true;
+                                }
+                                _ => {
+                                    return Err(e)
+                                        .context("Failed to create pause container after cleanup");
                                 }
                             }
                         }
                     }
-                    // Force stop the pause container, then remove.
-                    let _ = self
-                        .backend
-                        .stop_container(&pause_name, StopContainerOptions { t: 0 })
-                        .await;
-                    match self
-                        .backend
-                        .remove_container(&pause_name, RemoveContainerOptions { force: true })
-                        .await
-                    {
-                        Ok(_) => {
-                            // Wait briefly for the runtime to release the container name
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                        Err(rm_err) => {
-                            warn!(
-                                "Failed to remove pause container {}: {}",
-                                pause_name, rm_err
-                            );
-                            // Try waiting longer — runtime may still be processing
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        }
-                    }
-                    self.backend
-                        .create_container(&pause_name, config.clone())
-                        .await
-                        .context("Failed to create pause container after cleanup")?;
                 } else {
                     return Err(e).context("Failed to create pause container");
                 }
             }
         }
 
-        self.backend
-            .start_container(&pause_name)
-            .await
-            .context("Failed to start pause container")?;
+        if !adopted {
+            self.backend
+                .start_container(&pause_name)
+                .await
+                .context("Failed to start pause container")?;
+        }
 
         // K8s CRI RunPodSandbox is synchronous — returns only after the sandbox
         // is running. Docker's start_container returns immediately. We must block
@@ -3396,6 +3481,56 @@ impl ContainerRuntime {
             );
             return Ok(());
         };
+
+        // A restart path does not carry the pause container's address, and
+        // the pod's stored status may not have it either: the downward API's
+        // `status.podIP` would then be empty and the container would fail on
+        // start (`--bind :7500`). In the Docker bridge mode the pause
+        // container IS the pod's address, so read it back here.
+        let resolved_pod_ip: Option<String> = match pod_ip.filter(|ip| !ip.is_empty()) {
+            Some(ip) => Some(ip.to_owned()),
+            // The pause container's address is the pod's, and it survives
+            // the restart that lost the caller's argument; the stored
+            // status is the second choice (CNI mode fills it in).
+            None => {
+                // The pause container may still be waiting for its address
+                // at the instant the first app container starts: give it a
+                // moment rather than baking an empty POD_IP into the env.
+                let mut from_pause = None;
+                if !self.use_cni {
+                    for attempt in 0..20 {
+                        match self.get_pod_ip(pod_name).await {
+                            Ok(Some(ip)) if !ip.is_empty() => {
+                                info!(
+                                    "pod {}: resolved pod IP {} after {} polls",
+                                    pod_name,
+                                    ip,
+                                    attempt + 1
+                                );
+                                from_pause = Some(ip);
+                                break;
+                            }
+                            Ok(other) => {
+                                if attempt == 19 {
+                                    info!(
+                                        "pod {}: no pod IP after 20 polls (last {:?})",
+                                        pod_name, other
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                if attempt == 19 {
+                                    info!("pod {}: pod IP lookup failed: {e:#}", pod_name);
+                                }
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+                from_pause.or_else(|| pod.status.as_ref().and_then(|s| s.pod_ip.clone()))
+            }
+        };
+        let pod_ip = resolved_pod_ip.as_deref();
 
         info!(
             "Starting container: {} (netns: {:?})",
