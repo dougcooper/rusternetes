@@ -1309,6 +1309,17 @@ impl Kubelet {
         });
     }
 
+    /// The pod stored at `key`, if it is still the pod with `uid`. A pod that
+    /// was deleted and re-created under the same name is a different pod: a
+    /// sync of the old one must not write its terminal status over the new one.
+    async fn stored_pod(&self, key: &str, uid: &str) -> Option<Pod> {
+        self.storage
+            .get::<Pod>(key)
+            .await
+            .ok()
+            .filter(|p| p.metadata.uid == uid)
+    }
+
     async fn sync_pod(&self, pod: &Pod) -> Result<()> {
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
@@ -1420,7 +1431,7 @@ impl Kubelet {
                 .unwrap_or(false);
             if !has_finalizers {
                 // Update status to terminal phase before removing from storage.
-                if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+                if let Some(mut p) = self.stored_pod(&key, pod_uid).await {
                     let original = p.clone();
                     if let Some(ref mut status) = p.status {
                         if status.phase != Some(Phase::Failed)
@@ -1474,7 +1485,9 @@ impl Kubelet {
                 // back to SyncPod, which detects deletionTimestamp => needs_terminating,
                 // re-entering TerminatingPod indefinitely.
                 if pod.metadata.deletion_timestamp.is_some() {
-                    let _ = self.storage.delete(&key).await;
+                    if self.stored_pod(&key, pod_uid).await.is_some() {
+                        let _ = self.storage.delete(&key).await;
+                    }
                     self.pod_states.lock().unwrap().remove(pod_uid);
                     debug!(
                         "Pod {}/{} removed from storage (deletionTimestamp set, no finalizers)",
@@ -1485,7 +1498,7 @@ impl Kubelet {
                 }
             } else {
                 // Pod has finalizers — update status to Failed but don't delete
-                if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+                if let Some(mut p) = self.stored_pod(&key, pod_uid).await {
                     let original = p.clone();
                     if let Some(ref mut status) = p.status {
                         if status.phase != Some(Phase::Failed)
@@ -1538,7 +1551,7 @@ impl Kubelet {
             // Update pod status to terminal phase.
             // K8s kubelet NEVER deletes pods from the API server.
             let key = build_key("pods", Some(namespace), pod_name);
-            if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+            if let Some(mut p) = self.stored_pod(&key, pod_uid).await {
                 let original = p.clone();
                 if let Some(ref mut status) = p.status {
                     if status.phase != Some(Phase::Failed) {
