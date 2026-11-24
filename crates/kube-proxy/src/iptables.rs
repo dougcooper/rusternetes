@@ -19,9 +19,29 @@ fn detect_iptables_cmd() -> &'static str {
             return "/usr/sbin/iptables";
         }
     }
-    // Fall back to iptables-legacy (Podman, older systems)
-    info!("Using /usr/sbin/iptables-legacy (Podman/legacy backend)");
-    "/usr/sbin/iptables-legacy"
+    // Fall back to iptables-legacy (Podman on older systems), but only when
+    // it is really there: a missing binary surfaced as the misleading
+    // "Failed to create iptables chain: No such file or directory".
+    for candidate in ["/usr/sbin/iptables-legacy", "/usr/bin/iptables-legacy"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            info!("Using {candidate} (Podman/legacy backend)");
+            return candidate;
+        }
+    }
+    if Command::new("/usr/sbin/iptables")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        info!("Using /usr/sbin/iptables (nftables backend)");
+        return "/usr/sbin/iptables";
+    }
+    warn!("No iptables binary found; kube-proxy cannot program Service rules");
+    "/usr/sbin/iptables"
 }
 
 /// Detect the container bridge interface and its CIDR.
