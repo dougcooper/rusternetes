@@ -47,6 +47,18 @@ impl<S: Storage + 'static> PVBinderController<S> {
                 }
             };
 
+            // A provisioned volume appears after its claim's event has been
+            // handled: watch volumes too, or the claim waits for the resync.
+            let pv_prefix = rusternetes_storage::build_prefix("persistentvolumes", None);
+            let mut pv_watch = match self.storage.watch(&pv_prefix).await {
+                Ok(w) => w,
+                Err(e) => {
+                    error!("Failed to establish volume watch: {}, retrying", e);
+                    time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            };
+
             let mut resync = tokio::time::interval(std::time::Duration::from_secs(30));
             resync.tick().await;
 
@@ -65,6 +77,19 @@ impl<S: Storage + 'static> PVBinderController<S> {
                             }
                             None => {
                                 tracing::warn!("Watch stream ended, reconnecting");
+                                watch_broken = true;
+                            }
+                        }
+                    }
+                    event = pv_watch.next() => {
+                        match event {
+                            Some(Ok(_)) => self.enqueue_all(&queue).await,
+                            Some(Err(e)) => {
+                                tracing::warn!("Volume watch error: {}, reconnecting", e);
+                                watch_broken = true;
+                            }
+                            None => {
+                                tracing::warn!("Volume watch stream ended, reconnecting");
                                 watch_broken = true;
                             }
                         }
