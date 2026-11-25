@@ -5985,13 +5985,12 @@ impl ContainerRuntime {
                         Some(ContainerState::Terminated {
                             exit_code: exit_code as i32,
                             signal: None,
-                            reason: Some(if exit_code == 0 {
+                            // Exit 137 is any SIGKILL (a stop past its grace
+                            // period too): only the runtime knows an OOM kill.
+                            reason: Some(if state.oom_killed == Some(true) {
+                                "OOMKilled".to_string()
+                            } else if exit_code == 0 {
                                 "Completed".to_string()
-                            } else if exit_code == 137 {
-                                state
-                                    .error
-                                    .filter(|e| !e.is_empty())
-                                    .unwrap_or_else(|| "OOMKilled".to_string())
                             } else {
                                 state
                                     .error
