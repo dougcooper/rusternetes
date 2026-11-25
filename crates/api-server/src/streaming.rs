@@ -131,6 +131,7 @@ pub async fn handle_ws_exec(
     // channel byte) which we honor by dropping the writer half for stdin.
     let client_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let client_closed2 = client_closed.clone();
+    let exec_id = exec.id.clone();
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
         let mut exec_input = exec_input;
@@ -146,10 +147,16 @@ pub async fn handle_ws_exec(
                 Ok(Message::Binary(data)) if !data.is_empty() => {
                     let channel = data[0];
                     let payload = &data[1..];
-                    // Channel 0 is stdin; channels 1-3 are server→client only,
-                    // channel 4 (resize) is accepted but not acted on since
-                    // bollard doesn't expose resize_exec here.
-                    if channel == 0 {
+                    // Channel 0 is stdin, channel 4 the terminal size;
+                    // channels 1-3 are server→client only.
+                    if channel == 4 && tty {
+                        if let Some((width, height)) = terminal_size(payload) {
+                            let resize = bollard::exec::ResizeExecOptions { height, width };
+                            if let Err(e) = docker.resize_exec(&exec_id, resize).await {
+                                debug!("WS exec: resize of {} failed: {}", exec_id, e);
+                            }
+                        }
+                    } else if channel == 0 {
                         if payload.is_empty() {
                             // v5 close-stream signal for stdin
                             if let Some(mut w) = exec_input.take() {
@@ -263,6 +270,18 @@ pub async fn handle_ws_exec(
     };
     let _ = ws_sender.send(Message::Close(Some(close_frame))).await;
     debug!("WS exec completed for {}", container_id);
+}
+
+/// The size in a resize frame: `{"Width":80,"Height":24}`.
+fn terminal_size(payload: &[u8]) -> Option<(u16, u16)> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Size {
+        width: u16,
+        height: u16,
+    }
+    let size: Size = serde_json::from_slice(payload).ok()?;
+    Some((size.width, size.height))
 }
 
 /// Handle WebSocket attach
@@ -660,5 +679,19 @@ mod portforward_tests {
             }
         }
         assert_eq!(data, b"hi");
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::terminal_size;
+
+    #[test]
+    fn reads_a_resize_frame() {
+        assert_eq!(
+            terminal_size(br#"{"Width":120,"Height":40}"#),
+            Some((120, 40))
+        );
+        assert_eq!(terminal_size(b"not json"), None);
     }
 }
