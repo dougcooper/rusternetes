@@ -3848,7 +3848,22 @@ impl ContainerRuntime {
         // Build volume bindings
         let mut binds = Vec::new();
         let mut tmpfs_mounts: HashMap<String, String> = HashMap::new();
-        let docker_vol_mounts: Vec<Mount> = Vec::new();
+        // hostPath volumes: the host's own files, which a runtime must not
+        // relabel (an SELinux `:z` would rewrite the labels of whatever the
+        // pod names, `/etc` included).
+        let mut docker_vol_mounts: Vec<Mount> = Vec::new();
+        let host_path_volumes: std::collections::HashSet<String> = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.volumes.as_ref())
+            .map(|volumes| {
+                volumes
+                    .iter()
+                    .filter(|v| v.host_path.is_some())
+                    .map(|v| v.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Identify which volumes are emptyDir (should use tmpfs)
         let empty_dir_volumes: std::collections::HashSet<String> = pod
@@ -3982,6 +3997,12 @@ impl ContainerRuntime {
                                 "mode=0777".to_string()
                             };
                             tmpfs_mounts.insert(mount.mount_path.clone(), opts);
+                        } else if host_path_volumes.contains(&mount.name) {
+                            docker_vol_mounts.push(Mount {
+                                target: Some(mount.mount_path.clone()),
+                                source: Some(effective_host_path.clone()),
+                                read_only: Some(read_only),
+                            });
                         } else {
                             let ro_suffix = if read_only { ":ro" } else { "" };
                             let bind = format!(

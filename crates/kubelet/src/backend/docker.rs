@@ -14,6 +14,8 @@ use super::ContainerBackend;
 #[derive(Clone)]
 pub struct DockerBackend {
     docker: Docker,
+    /// Whether bind mounts need the SELinux shared label (`:z`).
+    relabel: bool,
 }
 
 impl DockerBackend {
@@ -21,8 +23,29 @@ impl DockerBackend {
     pub fn connect_with_local_defaults() -> Result<Self> {
         Ok(Self {
             docker: Docker::connect_with_local_defaults()?,
+            relabel: selinux_relabel(),
         })
     }
+}
+
+/// Whether bind mounts need an SELinux label for the container to read them.
+///
+/// Only true when SELinux is enforcing on this kernel, so AppArmor, no-LSM and
+/// non-Linux hosts never see a `:z`. `RUSTERNETES_SELINUX_RELABEL=0` (or `1`)
+/// overrides the probe.
+fn selinux_relabel() -> bool {
+    match std::env::var("RUSTERNETES_SELINUX_RELABEL")
+        .unwrap_or_default()
+        .to_lowercase()
+        .as_str()
+    {
+        "0" | "false" | "off" | "no" => return false,
+        "1" | "true" | "on" | "yes" => return true,
+        _ => {}
+    }
+    std::fs::read_to_string("/sys/fs/selinux/enforce")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
 }
 
 #[async_trait]
@@ -72,7 +95,7 @@ impl ContainerBackend for DockerBackend {
         };
         let created = self
             .docker
-            .create_container(Some(options), to_bollard_config(config))
+            .create_container(Some(options), to_bollard_config(config, self.relabel))
             .await?;
         Ok(created.id)
     }
@@ -336,7 +359,16 @@ fn log_output(l: bc::LogOutput) -> LogOutput {
     }
 }
 
-fn to_bollard_config(c: ContainerConfig) -> bc::Config<String> {
+/// Add the SELinux shared label to a `source:target[:options]` bind.
+fn relabel_bind(bind: &str) -> String {
+    match bind.splitn(3, ':').count() {
+        2 => format!("{bind}:z"),
+        3 => format!("{bind},z"),
+        _ => bind.to_string(),
+    }
+}
+
+fn to_bollard_config(c: ContainerConfig, relabel: bool) -> bc::Config<String> {
     bc::Config {
         image: c.image,
         entrypoint: c.entrypoint,
@@ -347,17 +379,30 @@ fn to_bollard_config(c: ContainerConfig) -> bc::Config<String> {
         hostname: c.hostname,
         exposed_ports: c.exposed_ports,
         host_config: c.host_config.map(|h| bm::HostConfig {
-            binds: h.binds,
-            mounts: h.mounts.map(|ms| {
-                ms.into_iter()
-                    .map(|m| bm::Mount {
-                        target: m.target,
-                        source: m.source,
-                        read_only: m.read_only,
-                        ..Default::default()
+            // SELinux hosts need the shared label on the kubelet's own bind
+            // mounts, which the daemon only accepts in the binds syntax. A
+            // `mount` is a host path the pod named: never relabelled.
+            binds: {
+                let binds = h.binds.into_iter().flatten().map(|bind| {
+                    if relabel {
+                        relabel_bind(&bind)
+                    } else {
+                        bind
+                    }
+                });
+                let mounts = h.mounts.into_iter().flatten().filter_map(|m| {
+                    let (Some(source), Some(target)) = (m.source, m.target) else {
+                        return None;
+                    };
+                    Some(if m.read_only.unwrap_or(false) {
+                        format!("{source}:{target}:ro")
+                    } else {
+                        format!("{source}:{target}")
                     })
-                    .collect()
-            }),
+                });
+                let all: Vec<String> = binds.chain(mounts).collect();
+                (!all.is_empty()).then_some(all)
+            },
             tmpfs: h.tmpfs,
             port_bindings: h.port_bindings.map(|pb| {
                 pb.into_iter()
