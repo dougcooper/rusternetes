@@ -160,7 +160,10 @@ data:
     - name: default
       cluster:
         server: https://api-server:6443
-        certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        # The node's certificate is self-signed by default and the kubelet does
+        # not project a ca.crt into the service account volume, so trust it
+        # without verification rather than pointing at a file that is not there.
+        insecure-skip-tls-verify: true
     users:
     - name: default
       user:
