@@ -13,7 +13,7 @@ use rusternetes_common::resources::{
 };
 use rusternetes_storage::{build_key, Storage};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,36 @@ fn named_for_pod(container: &crate::backend::ContainerSummary, pod_name: &str) -
             .strip_prefix(pod_name)
             .is_some_and(|rest| rest.starts_with('_'))
     })
+}
+
+/// The resolver configuration pods inherit from the node.
+///
+/// On a host with systemd-resolved, `/etc/resolv.conf` names only the stub
+/// listener on 127.0.0.53, which a pod in its own network namespace cannot
+/// reach; the servers behind it are in `/run/systemd/resolve/resolv.conf`.
+/// Kubernetes setups point the kubelet's `--resolv-conf` there for the same
+/// reason. A loopback server where that file does not exist (Docker's 127.0.0.11
+/// inside a container) is kept.
+fn node_resolv_conf() -> std::io::Result<String> {
+    resolv_conf_from(
+        Path::new("/etc/resolv.conf"),
+        Path::new("/run/systemd/resolve/resolv.conf"),
+    )
+}
+
+fn resolv_conf_from(etc: &Path, upstream: &Path) -> std::io::Result<String> {
+    let content = std::fs::read_to_string(etc)?;
+    let mut servers = content
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .map(|s| s.trim().parse::<std::net::IpAddr>());
+    let only_loopback = servers.all(|s| s.is_ok_and(|ip| ip.is_loopback()));
+    if only_loopback && content.lines().any(|l| l.trim().starts_with("nameserver")) {
+        if let Ok(upstream) = std::fs::read_to_string(upstream) {
+            return Ok(upstream);
+        }
+    }
+    Ok(content)
 }
 
 /// Wrapper for pre-encoded protobuf bytes (gRPC health check request).
@@ -4255,12 +4285,12 @@ impl ContainerRuntime {
                     String::new()
                 }
                 "Default" => {
-                    // Policy "Default": use the node's (host) /etc/resolv.conf
-                    match std::fs::read_to_string("/etc/resolv.conf") {
+                    // Policy "Default": use the node's resolver configuration
+                    match node_resolv_conf() {
                         Ok(content) => content,
                         Err(e) => {
                             warn!(
-                                "Failed to read host /etc/resolv.conf for DNS policy Default: {}",
+                                "Failed to read the node's resolv.conf for DNS policy Default: {}",
                                 e
                             );
                             // Fall back to cluster DNS
@@ -4280,7 +4310,7 @@ impl ContainerRuntime {
                     // For ClusterFirstWithHostNet, if on host network, still use cluster DNS.
                     if dns_policy == "ClusterFirst" && is_host_network {
                         // ClusterFirst + host network: Kubernetes falls back to host DNS
-                        match std::fs::read_to_string("/etc/resolv.conf") {
+                        match node_resolv_conf() {
                             Ok(content) => content,
                             Err(_) => format!(
                                 "nameserver {}\nsearch {}.svc.{} svc.{} {}\noptions ndots:5\n",
@@ -4296,14 +4326,11 @@ impl ContainerRuntime {
                         // Container DNS first so container hostnames (api-server) resolve.
                         // Cluster DNS second for K8s service names.
                         // K8s ref: pkg/kubelet/network/dns/dns.go — getClusterDNS()
-                        let host_dns =
-                            std::fs::read_to_string("/etc/resolv.conf")
-                                .ok()
-                                .and_then(|c| {
-                                    c.lines().find(|l| l.starts_with("nameserver")).map(|l| {
-                                        l.trim_start_matches("nameserver").trim().to_string()
-                                    })
-                                });
+                        let host_dns = node_resolv_conf().ok().and_then(|c| {
+                            c.lines()
+                                .find(|l| l.starts_with("nameserver"))
+                                .map(|l| l.trim_start_matches("nameserver").trim().to_string())
+                        });
                         let nameservers = match host_dns {
                             Some(dns) if self.pod_prefer_cluster_dns => {
                                 format!("nameserver {}\nnameserver {}", self.cluster_dns, dns)
@@ -8344,7 +8371,7 @@ impl Drop for StartInFlight {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContainerRuntime, StartInFlight};
+    use super::{resolv_conf_from, ContainerRuntime, StartInFlight};
     use rusternetes_common::resources::{Container, ContainerState, ContainerStatus, Pod, PodSpec};
     use rusternetes_common::types::{ObjectMeta, TypeMeta};
     use std::collections::HashSet;
@@ -9579,6 +9606,32 @@ mod tests {
             .and_then(|s| s.dns_policy.as_deref())
             .unwrap_or("ClusterFirst");
         assert_eq!(dns_policy, "ClusterFirst");
+    }
+
+    #[test]
+    fn a_stub_resolver_on_loopback_gives_way_to_the_servers_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("resolv.conf");
+        let upstream = dir.path().join("upstream.conf");
+        std::fs::write(&upstream, "nameserver 192.168.1.1\n").unwrap();
+
+        // systemd-resolved's stub: pods get the servers behind it.
+        std::fs::write(&etc, "nameserver 127.0.0.53\nsearch lan\n").unwrap();
+        assert_eq!(
+            resolv_conf_from(&etc, &upstream).unwrap(),
+            "nameserver 192.168.1.1\n"
+        );
+
+        // A real server is kept, and so is a loopback one with nothing behind it.
+        std::fs::write(&etc, "nameserver 10.0.0.2\nnameserver 127.0.0.53\n").unwrap();
+        assert!(resolv_conf_from(&etc, &upstream)
+            .unwrap()
+            .starts_with("nameserver 10.0.0.2"));
+        std::fs::write(&etc, "nameserver 127.0.0.11\n").unwrap();
+        assert_eq!(
+            resolv_conf_from(&etc, &dir.path().join("missing")).unwrap(),
+            "nameserver 127.0.0.11\n"
+        );
     }
 
     #[test]
