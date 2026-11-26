@@ -36,6 +36,18 @@ fn of_pod(container: &crate::backend::ContainerSummary, uid: &str) -> bool {
         .is_none_or(|label| label == uid)
 }
 
+/// Whether a container is named for the pod `pod_name`: `{pod}_{container}`.
+/// The backend's name filter matches anywhere in a name, so pod `web` also
+/// finds `my-web_app`; pod and container names never hold `_`, so the prefix
+/// tells them apart.
+fn named_for_pod(container: &crate::backend::ContainerSummary, pod_name: &str) -> bool {
+    container.names.iter().flatten().any(|name| {
+        name.trim_start_matches('/')
+            .strip_prefix(pod_name)
+            .is_some_and(|rest| rest.starts_with('_'))
+    })
+}
+
 /// Wrapper for pre-encoded protobuf bytes (gRPC health check request).
 #[derive(Clone, Debug, Default)]
 struct EncodedBytes(Vec<u8>);
@@ -650,14 +662,8 @@ impl ContainerRuntime {
 
         // An earlier pod of the same name that is still inside its grace
         // period holds the container names this pod needs: wait for it.
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
         let earlier = self
-            .backend
-            .list_containers(ListContainersOptions {
-                all: false,
-                filters,
-            })
+            .pod_containers(pod_name, false)
             .await?
             .into_iter()
             .any(|c| !of_pod(&c, &pod.metadata.uid));
@@ -671,26 +677,16 @@ impl ContainerRuntime {
         // K8s does this in SyncPod before creating new containers.
         // Without this, Docker returns 409 Conflict for container name reuse.
         // K8s ref: pkg/kubelet/kuberuntime/kuberuntime_manager.go — SyncPod
-        if let Ok(containers) = self
-            .backend
-            .list_containers(ListContainersOptions {
-                all: true,
-                filters: {
-                    let mut f = std::collections::HashMap::new();
-                    f.insert("name".to_string(), vec![format!("^/{}", pod_name)]);
-                    f.insert(
-                        "status".to_string(),
-                        vec![
-                            "exited".to_string(),
-                            "dead".to_string(),
-                            "created".to_string(),
-                        ],
-                    );
-                    f
-                },
-            })
-            .await
-        {
+        if let Ok(containers) = self.pod_containers(pod_name, true).await.map(|all| {
+            all.into_iter()
+                .filter(|c| {
+                    matches!(
+                        c.state.as_deref(),
+                        Some("exited") | Some("dead") | Some("created")
+                    )
+                })
+                .collect::<Vec<_>>()
+        }) {
             // Remove old containers in parallel for faster cleanup
             let remove_futures: Vec<_> = containers
                 .iter()
@@ -5161,10 +5157,7 @@ impl ContainerRuntime {
     pub async fn stop_and_remove_pod(&self, pod_name: &str) -> Result<()> {
         self.clear_probe_states_for_pod(pod_name);
 
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-        let options = ListContainersOptions { all: true, filters };
-        let containers = self.backend.list_containers(options).await?;
+        let containers = self.pod_containers(pod_name, true).await?;
 
         for container in containers {
             if let Some(id) = container.id {
@@ -5196,13 +5189,7 @@ impl ContainerRuntime {
             pod_name, grace_period_seconds
         );
 
-        // List all containers with this pod prefix
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions { all: true, filters };
-
-        let containers = self.backend.list_containers(options).await?;
+        let containers = self.pod_containers(pod_name, true).await?;
 
         // Stop app containers first, then the pause container last.
         // The pause container owns the network namespace — stopping it first
@@ -5351,15 +5338,7 @@ impl ContainerRuntime {
 
     /// Check if a pod's containers are running
     pub async fn is_pod_running(&self, pod_name: &str, pod_uid: &str) -> Result<bool> {
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions {
-            all: false, // Only running containers
-            filters,
-        };
-
-        let containers = self.backend.list_containers(options).await?;
+        let containers = self.pod_containers(pod_name, false).await?;
         // Check that at least one non-pause container is running.
         // Just the pause container running doesn't count — the app containers may have
         // failed to start (e.g., CreateContainerConfigError from subpath validation).
@@ -5378,15 +5357,7 @@ impl ContainerRuntime {
     /// If app containers exist, all init containers must have completed successfully.
     async fn has_any_app_container(&self, pod: &Pod) -> bool {
         let pod_name = &pod.metadata.name;
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions {
-            all: true, // Include exited/created containers
-            filters,
-        };
-
-        let containers = match self.backend.list_containers(options).await {
+        let containers = match self.pod_containers(pod_name, true).await {
             Ok(c) => c,
             Err(_) => return false,
         };
@@ -7158,17 +7129,10 @@ impl ContainerRuntime {
             );
         }
 
-        // List all containers with this pod prefix
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions { all: true, filters };
-
         // Only this pod's containers: a pod re-created under the same name
         // may already be running its own.
         let containers: Vec<_> = self
-            .backend
-            .list_containers(options)
+            .pod_containers(pod_name, true)
             .await?
             .into_iter()
             .filter(|c| of_pod(c, &pod.metadata.uid))
@@ -7554,26 +7518,14 @@ impl ContainerRuntime {
         // Fallback to Docker/Podman network inspection
         // Look specifically for the pause container which owns the network namespace
         let pause_name = format!("{}_pause", pod_name);
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![pause_name.clone()]);
-
-        let options = ListContainersOptions {
-            all: false, // Only running containers
-            filters,
-        };
-
-        let mut containers = self.backend.list_containers(options).await?;
-
-        // If no pause container, try any container matching the pod name
-        if containers.is_empty() {
-            let mut filters2 = HashMap::new();
-            filters2.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-            let options2 = ListContainersOptions {
-                all: false,
-                filters: filters2,
-            };
-            containers = self.backend.list_containers(options2).await?;
-        }
+        let mut containers = self.pod_containers(pod_name, false).await?;
+        // The pause container first: it owns the pod's network namespace.
+        containers.sort_by_key(|c| {
+            !c.names
+                .iter()
+                .flatten()
+                .any(|n| n.trim_start_matches('/') == pause_name)
+        });
 
         // Get the IP from the pause container (or first matching)
         if let Some(container) = containers.first() {
@@ -8097,15 +8049,26 @@ impl ContainerRuntime {
         Ok(pod_names.into_iter().collect())
     }
 
+    /// The containers named for `pod_name`; with `all`, stopped ones too.
+    async fn pod_containers(
+        &self,
+        pod_name: &str,
+        all: bool,
+    ) -> Result<Vec<crate::backend::ContainerSummary>> {
+        let filters = HashMap::from([("name".to_string(), vec![format!("{}_", pod_name)])]);
+        let mut containers = self
+            .backend
+            .list_containers(ListContainersOptions { all, filters })
+            .await?;
+        containers.retain(|c| named_for_pod(c, pod_name));
+        Ok(containers)
+    }
+
     /// The running containers named for `pod_name`, with the UID of the pod
     /// each was started for. Containers without the label are left out.
     pub async fn running_containers_by_uid(&self, pod_name: &str) -> Vec<(String, String)> {
         let prefix = format!("{}_", pod_name);
-        let options = ListContainersOptions {
-            all: false,
-            filters: HashMap::from([("name".to_string(), vec![prefix.clone()])]),
-        };
-        let Ok(containers) = self.backend.list_containers(options).await else {
+        let Ok(containers) = self.pod_containers(pod_name, false).await else {
             return Vec::new();
         };
         let mut found = Vec::new();
@@ -11967,6 +11930,34 @@ mod backend_tests {
             "{:?}",
             backend.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn a_pod_does_not_claim_the_containers_of_a_pod_whose_name_ends_like_it() {
+        let backend = Arc::new(FakeBackend::new("fake"));
+        backend.add_for_pod("my-web_pause", "running", "other");
+        backend.add_for_pod("my-web_app", "running", "other");
+        let (runtime, _v) = runtime_with(backend.clone()).await;
+        assert!(!runtime.is_pod_running("web", "web-uid").await.unwrap());
+
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default", "uid": "web-uid"},
+            "spec": {"containers": [{"name": "app", "image": "busybox"}]}
+        }))
+        .unwrap();
+        runtime.stop_pod_for(&pod, 0).await.unwrap();
+        runtime.stop_and_remove_pod("web").await.unwrap();
+        assert!(
+            !backend
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("stop ") || c.starts_with("remove ")),
+            "{:?}",
+            backend.calls()
+        );
+        assert_eq!(runtime.get_pod_ip("web").await.unwrap(), None);
     }
 
     #[tokio::test]
