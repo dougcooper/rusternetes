@@ -40,6 +40,9 @@ reqwest = { workspace = true }
 cel.workspace = true
 prost.workspace = true
 prost-types.workspace = true
+# Opening sockets in a pod's network namespace (see `netns`).
+libc = "0.2"
+rustix = { version = "1", features = ["net", "process", "thread"] }
 
 [features]
 default = []

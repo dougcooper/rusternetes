@@ -11,6 +11,7 @@ pub mod error;
 pub mod field_selector;
 pub mod label_selector;
 pub mod leader_election;
+pub mod netns;
 pub mod observability;
 pub mod pagination;
 pub mod protobuf;

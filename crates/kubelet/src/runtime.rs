@@ -7,12 +7,14 @@ use crate::backend::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures_util::StreamExt;
+use rusternetes_common::netns;
 use rusternetes_common::resources::{
     ConfigMap, Container, ContainerState, ContainerStatus, ExecAction, GRPCAction, HTTPGetAction,
     LifecycleHandler, PersistentVolume, PersistentVolumeClaim, Pod, Probe, Secret, TCPSocketAction,
 };
 use rusternetes_storage::{build_key, Storage};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -6660,6 +6662,41 @@ impl ContainerRuntime {
         self.extract_container_ip(inspect.network_settings)
     }
 
+    /// Where a probe of `container_name` dials `port`: the pod's address, as
+    /// [`netns::reachable`] makes it reachable from the node. On rootless
+    /// Podman nothing on the host routes to a pod, so this is a loopback relay
+    /// into the pod's network namespace; elsewhere it is the address itself.
+    /// Returns the address to dial and the pod's own, or `None` when nothing
+    /// listens there.
+    async fn probe_address(
+        &self,
+        container_name: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Option<(SocketAddr, SocketAddr)> {
+        let ip = self.get_effective_container_ip(container_name).await;
+        let ip: IpAddr = match ip.parse() {
+            Ok(ip) => ip,
+            Err(e) => {
+                debug!("Probe address {ip} of {container_name} is not an IP: {e}");
+                return None;
+            }
+        };
+        // Every container of a pod shares the pod's network namespace.
+        let pid = match self.backend.inspect_container(container_name).await {
+            Ok(inspect) => inspect.state.and_then(|state| state.pid),
+            Err(_) => None,
+        };
+        let pod = SocketAddr::new(ip, port);
+        match netns::reachable(pid, pod, timeout).await {
+            Ok(target) => Some((target, pod)),
+            Err(e) => {
+                debug!("Probe of {container_name} cannot reach {ip}:{port}: {e}");
+                None
+            }
+        }
+    }
+
     async fn check_http_probe(
         &self,
         container_name: &str,
@@ -6667,13 +6704,6 @@ impl ContainerRuntime {
         http_get: &HTTPGetAction,
         timeout: Duration,
     ) -> Result<bool> {
-        // Use host field if specified, otherwise resolve container IP
-        let ip = if let Some(ref host) = http_get.host {
-            host.clone()
-        } else {
-            self.get_effective_container_ip(container_name).await
-        };
-
         // Resolve named port via container.ports[].name lookup (K8s IntOrString).
         let port =
             match rusternetes_common::resources::resolve_probe_port(&http_get.port, container) {
@@ -6687,23 +6717,42 @@ impl ContainerRuntime {
                 }
             };
 
+        // Use host field if specified (dialled from the node), otherwise the
+        // pod's address. A pod reached through a relay is still named in the
+        // Host header, and a redirect, which would leave the relay, is
+        // answered by its status code alone.
+        let (target, host_header) = match http_get.host {
+            Some(ref host) => (format!("{host}:{port}"), None),
+            None => match self.probe_address(container_name, port, timeout).await {
+                Some((target, pod)) if target == pod => (target.to_string(), None),
+                Some((relay, pod)) => (relay.to_string(), Some(pod.to_string())),
+                None => return Ok(false),
+            },
+        };
+
         // Kubernetes sends scheme as uppercase ("HTTP", "HTTPS") — lowercase for URL
         let scheme = http_get.scheme.as_deref().unwrap_or("HTTP").to_lowercase();
         let path = http_get.path.as_deref().unwrap_or("/");
-        let url = format!("{}://{}:{}{}", scheme, ip, port, path);
+        let url = format!("{}://{}{}", scheme, target, path);
 
         debug!("HTTP probe: {}", url);
 
         // Kubernetes probes skip TLS verification (accept self-signed certs).
         // Disable proxy to ensure direct connection to pod IPs.
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             .timeout(timeout)
             .danger_accept_invalid_certs(true)
-            .no_proxy()
-            .build()?;
+            .no_proxy();
+        if host_header.is_some() {
+            client = client.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = client.build()?;
 
         // Build request with custom headers from probe spec (K8s sends these)
         let mut request = client.get(&url);
+        if let Some(host) = host_header {
+            request = request.header(reqwest::header::HOST, host);
+        }
         if let Some(ref headers) = http_get.http_headers {
             for header in headers {
                 if let Ok(name) = reqwest::header::HeaderName::from_bytes(header.name.as_bytes()) {
@@ -6734,9 +6783,6 @@ impl ContainerRuntime {
         tcp_socket: &TCPSocketAction,
         timeout: Duration,
     ) -> Result<bool> {
-        // Get container IP (resolving through pause container if needed)
-        let ip = self.get_effective_container_ip(container_name).await;
-
         let port =
             match rusternetes_common::resources::resolve_probe_port(&tcp_socket.port, container) {
                 Some(p) => p,
@@ -6749,13 +6795,21 @@ impl ContainerRuntime {
                 }
             };
 
-        let addr = format!("{}:{}", ip, port);
-        debug!("TCP probe: {}", addr);
-
-        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr)).await {
-            Ok(Ok(_)) => Ok(true),
-            _ => Ok(false),
-        }
+        // Get container IP (resolving through pause container if needed)
+        let ip = self.get_effective_container_ip(container_name).await;
+        debug!("TCP probe: {}:{}", ip, port);
+        let Ok(ip) = ip.parse::<IpAddr>() else {
+            return Ok(false);
+        };
+        // The connection is made from inside the pod's network when the node
+        // cannot route to it (rootless Podman).
+        let pid = match self.backend.inspect_container(container_name).await {
+            Ok(inspect) => inspect.state.and_then(|state| state.pid),
+            Err(_) => None,
+        };
+        Ok(netns::connect(pid, SocketAddr::new(ip, port), timeout)
+            .await
+            .is_ok())
     }
 
     async fn check_exec_probe(
@@ -6816,7 +6870,6 @@ impl ContainerRuntime {
         grpc: &GRPCAction,
         timeout: Duration,
     ) -> Result<bool> {
-        let ip = self.get_effective_container_ip(container_name).await;
         let port = match rusternetes_common::resources::resolve_probe_port(&grpc.port, container) {
             Some(p) => p,
             None => {
@@ -6827,7 +6880,10 @@ impl ContainerRuntime {
                 return Ok(false);
             }
         };
-        let addr = format!("http://{}:{}", ip, port);
+        let Some((target, _)) = self.probe_address(container_name, port, timeout).await else {
+            return Ok(false);
+        };
+        let addr = format!("http://{}", target);
         debug!("gRPC probe: {} service={:?}", addr, grpc.service);
 
         let endpoint = match tonic::transport::Endpoint::from_shared(addr.clone()) {
@@ -7091,22 +7147,52 @@ impl ContainerRuntime {
                 }
             };
 
+            let hook_timeout = Duration::from_secs(10);
+            // The pod's own address may only be reachable from inside its
+            // network (rootless Podman): go through a relay, as probes do.
+            let (target, host_header) = match ip.parse::<IpAddr>() {
+                Ok(addr) if http_get.host.is_none() => {
+                    let pid = self
+                        .backend
+                        .inspect_container(container_name)
+                        .await
+                        .ok()
+                        .and_then(|inspect| inspect.state)
+                        .and_then(|state| state.pid);
+                    let pod = SocketAddr::new(addr, hook_port);
+                    let target = netns::reachable(pid, pod, hook_timeout)
+                        .await
+                        .with_context(|| format!("Lifecycle HTTP handler cannot reach {pod}"))?;
+                    if target == pod {
+                        (target.to_string(), None)
+                    } else {
+                        (target.to_string(), Some(pod.to_string()))
+                    }
+                }
+                _ => (format!("{}:{}", ip, hook_port), None),
+            };
             let scheme = http_get.scheme.as_deref().unwrap_or("HTTP").to_lowercase();
             let path = http_get.path.as_deref().unwrap_or("/");
-            let url = format!("{}://{}:{}{}", scheme, ip, hook_port, path);
+            let url = format!("{}://{}{}", scheme, target, path);
 
             info!(
                 "Lifecycle HTTP handler: {} for container {}",
                 url, container_name
             );
 
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
+            let mut client = reqwest::Client::builder()
+                .timeout(hook_timeout)
                 .danger_accept_invalid_certs(true)
-                .no_proxy()
-                .build()?;
+                .no_proxy();
+            if host_header.is_some() {
+                client = client.redirect(reqwest::redirect::Policy::none());
+            }
+            let client = client.build()?;
 
             let mut request = client.get(&url);
+            if let Some(host) = host_header {
+                request = request.header(reqwest::header::HOST, host);
+            }
 
             // Add custom HTTP headers from the handler spec
             if let Some(ref headers) = http_get.http_headers {
@@ -7137,6 +7223,7 @@ impl ContainerRuntime {
         } else if let Some(ref tcp_socket) = handler.tcp_socket {
             // Open TCP connection to the container
             let inspect = self.backend.inspect_container(container_name).await?;
+            let pid = inspect.state.as_ref().and_then(|state| state.pid);
 
             let ip = inspect
                 .network_settings
@@ -7152,23 +7239,18 @@ impl ContainerRuntime {
                             container_name
                         )
                     })?;
-            let addr = format!("{}:{}", ip, port);
+            let addr = SocketAddr::new(
+                ip.parse::<IpAddr>()
+                    .with_context(|| format!("Lifecycle TCP handler: bad address {ip}"))?,
+                port,
+            );
             debug!("Lifecycle TCP handler: {}", addr);
 
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                tokio::net::TcpStream::connect(&addr),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    return Err(anyhow::anyhow!("Lifecycle TCP handler failed: {}", e));
-                }
-                Err(_) => {
-                    return Err(anyhow::anyhow!("Lifecycle TCP handler timed out"));
-                }
-            }
+            // Connect from inside the pod's network when the node cannot
+            // route to it (rootless Podman), as probes do.
+            netns::connect(pid, addr, Duration::from_secs(10))
+                .await
+                .map_err(|e| anyhow::anyhow!("Lifecycle TCP handler failed: {}", e))?;
         } else if let Some(ref sleep) = handler.sleep {
             // Sleep for the specified duration
             debug!("Lifecycle sleep handler: {}s", sleep.seconds);
