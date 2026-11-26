@@ -70,4 +70,4 @@ COPY --from=console-builder /console/dist /app/console
 EXPOSE 6443 10250
 
 ENTRYPOINT ["/app/rusternetes"]
-CMD ["--storage-backend", "sqlite", "--tls", "--console-dir", "/app/console"]
+CMD ["--bind-address", "0.0.0.0:6443", "--storage-backend", "sqlite", "--tls", "--console-dir", "/app/console"]

@@ -36,7 +36,10 @@ struct Args {
     redis_url: String,
 
     /// API server bind address
-    #[arg(long, default_value = "0.0.0.0:6443")]
+    ///
+    /// Loopback by default: the API server is reachable from other
+    /// machines only when this names an address on their network.
+    #[arg(long, default_value = "127.0.0.1:6443")]
     bind_address: String,
 
     /// Node name for the embedded kubelet

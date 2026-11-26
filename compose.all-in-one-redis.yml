@@ -55,6 +55,8 @@ services:
       - KUBERNETES_SERVICE_HOST_OVERRIDE=10.89.0.10
       - KUBELET_VOLUMES_PATH=${KUBELET_VOLUMES_PATH}
     command:
+      - "--bind-address"
+      - "0.0.0.0:6443"
       - "--storage-backend"
       - "redis"
       - "--redis-url"

@@ -107,7 +107,7 @@ This starts the API server, scheduler, controller manager, kubelet, and kube-pro
 | `--storage-backend` | `sqlite` | `sqlite`, `etcd`, or `redis` |
 | `--data-dir` | `./data/rusternetes.db` | SQLite database path |
 | `--redis-url` | `redis://localhost:6379` | Redis URL (redis backend) |
-| `--bind-address` | `0.0.0.0:6443` | API server listen address |
+| `--bind-address` | `127.0.0.1:6443` | API server listen address |
 | `--node-name` | `node-1` | Kubelet node name |
 | `--tls` | off | Enable TLS with self-signed cert |
 | `--skip-auth` | `true` | Skip authentication (dev mode) |

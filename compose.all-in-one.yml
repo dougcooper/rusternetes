@@ -35,6 +35,8 @@ services:
       - KUBERNETES_SERVICE_HOST_OVERRIDE=api-server
       - KUBELET_VOLUMES_PATH=${KUBELET_VOLUMES_PATH}
     command:
+      - "--bind-address"
+      - "0.0.0.0:6443"
       - "--storage-backend"
       - "sqlite"
       - "--data-dir"

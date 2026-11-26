@@ -44,7 +44,10 @@ use tracing::{info, warn, Level};
 #[command(about = "Rusternetes API Server - Kubernetes API reimplemented in Rust")]
 struct Args {
     /// Address to bind to
-    #[arg(long, default_value = "0.0.0.0:6443")]
+    ///
+    /// Loopback by default: the API server is reachable from other
+    /// machines only when this names an address on their network.
+    #[arg(long, default_value = "127.0.0.1:6443")]
     bind_address: String,
 
     /// Etcd endpoints (comma-separated)
