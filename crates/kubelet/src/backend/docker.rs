@@ -89,6 +89,30 @@ impl ContainerBackend for DockerBackend {
         Ok(Some(format!("{scheme}://{}", engine.version)))
     }
 
+    async fn ensure_network(&self, name: &str) -> Result<()> {
+        // The daemon's own modes are not networks to create.
+        if matches!(name, "host" | "none" | "bridge" | "podman") || name.contains(':') {
+            return Ok(());
+        }
+        match self.docker.inspect_network::<String>(name, None).await {
+            Ok(_) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                self.docker
+                    .create_network(bollard::network::CreateNetworkOptions {
+                        name: name.to_string(),
+                        driver: "bridge".to_string(),
+                        ..Default::default()
+                    })
+                    .await?;
+                tracing::info!("Created network {name} for pods");
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn inspect_image(&self, image: &str) -> Result<ImageInspect> {
         let info = self.docker.inspect_image(image).await?;
         Ok(ImageInspect {

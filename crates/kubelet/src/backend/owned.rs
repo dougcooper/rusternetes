@@ -56,6 +56,10 @@ impl ContainerBackend for Owned {
         self.inner.runtime_version().await
     }
 
+    async fn ensure_network(&self, name: &str) -> Result<()> {
+        self.inner.ensure_network(name).await
+    }
+
     async fn inspect_image(&self, image: &str) -> Result<ImageInspect> {
         self.inner.inspect_image(image).await
     }

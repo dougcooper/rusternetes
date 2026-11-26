@@ -37,6 +37,11 @@ pub trait ContainerBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Make sure the network pods join exists, creating it when it does not.
+    async fn ensure_network(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn inspect_image(&self, image: &str) -> Result<ImageInspect>;
 
     /// Pull an image, yielding progress messages.

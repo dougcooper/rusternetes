@@ -275,12 +275,18 @@ impl ContainerRuntime {
         kubernetes_service_host: String,
         pod_prefer_cluster_dns: bool,
     ) -> Result<Self> {
-        info!("Using volumes base path: {}", volumes_base_path);
         info!(
             "Cluster DNS: {}, domain: {}, network: {}",
             cluster_dns, cluster_domain, network
         );
         info!("Kubernetes service host: {}", kubernetes_service_host);
+
+        // The daemon takes a relative bind source for the name of a volume.
+        let volumes_base_path = std::path::absolute(&volumes_base_path)
+            .with_context(|| format!("cannot resolve the volume directory {volumes_base_path}"))?
+            .to_string_lossy()
+            .into_owned();
+        info!("Using volumes base path: {}", volumes_base_path);
 
         // Initialize CNI if plugins are available
         let (cni, use_cni) = match Self::initialize_cni() {
@@ -296,6 +302,12 @@ impl ContainerRuntime {
                 (None, false)
             }
         };
+
+        if !use_cni {
+            if let Err(e) = backend.ensure_network(&network).await {
+                warn!("Cannot make sure network {network} exists: {e:#}");
+            }
+        }
 
         // Use the same JWT secret as the API server for token generation
         let jwt_secret = std::env::var("JWT_SECRET")
@@ -393,7 +405,7 @@ impl ContainerRuntime {
             .args(["netns", "add", test_netns])
             .output();
 
-        if let Ok(output) = create_result {
+        if let Ok(output) = &create_result {
             if output.status.success()
                 || String::from_utf8_lossy(&output.stderr).contains("File exists")
             {
@@ -410,6 +422,18 @@ impl ContainerRuntime {
                     "Network namespace isolation prevents CNI usage"
                 ));
             }
+        }
+        // A kubelet that cannot make network namespaces (not root, or no
+        // `ip`) cannot run CNI plugins either.
+        match create_result {
+            Ok(output) if !output.status.success() => {
+                return Err(anyhow::anyhow!(
+                    "cannot create network namespaces: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(e) => return Err(anyhow::anyhow!("cannot run ip: {e}")),
+            Ok(_) => {}
         }
 
         let cni = CniRuntime::new(cni_plugin_paths, cni_config_dir)?
