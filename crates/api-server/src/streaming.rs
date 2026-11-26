@@ -407,8 +407,33 @@ pub async fn handle_portforward_websocket(socket: WebSocket, pod: Pod, ports: Ve
         }
     };
 
-    run_portforward(socket, &pod_ip, &ports).await;
+    let pid = sandbox_pid(&pod).await;
+    run_portforward(socket, &pod_ip, pid, &ports).await;
 }
+
+/// The pid of the pod's sandbox (its pause container), whose network the
+/// pod's containers share, if the container runtime reports one for this
+/// very pod. Port-forward connects from inside that network when the API
+/// server cannot route to the pod's address (rootless Podman).
+pub(crate) async fn sandbox_pid(pod: &Pod) -> Option<i64> {
+    let docker = bollard::Docker::connect_with_local_defaults().ok()?;
+    let inspect = docker
+        .inspect_container(&format!("{}_pause", pod.metadata.name), None)
+        .await
+        .ok()?;
+    let uid = inspect
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref())
+        .and_then(|labels| labels.get("io.kubernetes.pod.uid"));
+    if uid != Some(&pod.metadata.uid) {
+        return None;
+    }
+    inspect.state.and_then(|state| state.pid)
+}
+
+/// How long port-forward waits to connect to a pod's port.
+const PORTFORWARD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Frame announcing `port` on `channel`.
 fn portforward_header_frame(channel: u8, port: u16) -> Vec<u8> {
@@ -426,7 +451,7 @@ fn portforward_data_frame(channel: u8, data: &[u8]) -> Vec<u8> {
 
 /// Forward every port in `ports` to `host` over `socket` until the client
 /// closes it or every target connection has ended.
-async fn run_portforward(socket: WebSocket, host: &str, ports: &[u16]) {
+async fn run_portforward(socket: WebSocket, host: &str, pid: Option<i64>, ports: &[u16]) {
     use std::collections::HashMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -459,7 +484,13 @@ async fn run_portforward(socket: WebSocket, host: &str, ports: &[u16]) {
         }
 
         let target = format!("{}:{}", host, port);
-        match TcpStream::connect(&target).await {
+        let connected = match target.parse::<std::net::SocketAddr>() {
+            Ok(addr) => {
+                rusternetes_common::netns::connect(pid, addr, PORTFORWARD_CONNECT_TIMEOUT).await
+            }
+            Err(_) => TcpStream::connect(&target).await,
+        };
+        match connected {
             Ok(tcp) => {
                 let (mut tcp_read, tcp_write) = tcp.into_split();
                 tcp_writers.insert(data_channel, tcp_write);
@@ -535,7 +566,7 @@ mod portforward_tests {
                 async move {
                     ws.protocols(["v4.channel.k8s.io"])
                         .on_upgrade(move |socket| async move {
-                            run_portforward(socket, "127.0.0.1", &ports).await
+                            run_portforward(socket, "127.0.0.1", None, &ports).await
                         })
                 }
             }),

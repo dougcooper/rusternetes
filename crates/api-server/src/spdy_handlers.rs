@@ -203,13 +203,14 @@ pub async fn handle_spdy_portforward(spdy: SpdyConnection, pod: Pod, ports: Vec<
     };
 
     let spdy = Arc::new(spdy);
+    let pid = crate::streaming::sandbox_pid(&pod).await;
 
     for port in ports {
         let pod_ip = pod_ip.clone();
         let spdy_clone = Arc::clone(&spdy);
 
         tokio::spawn(async move {
-            match setup_port_forward(spdy_clone, &pod_ip, port).await {
+            match setup_port_forward(spdy_clone, &pod_ip, pid, port).await {
                 Ok(_) => info!("Port-forward for port {} completed", port),
                 Err(e) => error!("Port-forward for port {} failed: {}", port, e),
             }
@@ -232,15 +233,20 @@ pub async fn handle_spdy_portforward(spdy: SpdyConnection, pod: Pod, ports: Vec<
 async fn setup_port_forward(
     spdy: Arc<SpdyConnection>,
     pod_ip: &str,
+    pid: Option<i64>,
     port: u16,
 ) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     let target = format!("{}:{}", pod_ip, port);
     info!("Setting up port-forward to {}", target);
 
-    let tcp = TcpStream::connect(&target)
+    let addr: std::net::SocketAddr = target
+        .parse()
+        .map_err(|e| anyhow::anyhow!("Bad pod address {}: {}", target, e))?;
+    // Connect from inside the pod's network when the API server cannot
+    // route to it (rootless Podman).
+    let tcp = rusternetes_common::netns::connect(pid, addr, std::time::Duration::from_secs(10))
         .await
         .map_err(|e| anyhow::anyhow!("Failed to connect to {}: {}", target, e))?;
 
