@@ -11,6 +11,7 @@ use rusternetes_common::{
 use rusternetes_storage::{build_key, build_prefix, Storage, StorageBackend, WatchEvent};
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -536,7 +537,7 @@ impl Kubelet {
         let mut node: Node = self.storage.get(&key).await?;
 
         // Get current node resource statistics
-        let node_stats = get_node_stats();
+        let node_stats = get_node_stats(Path::new(self.runtime.volumes_base_path()));
 
         // Check if eviction is needed — scoped block ensures the MutexGuard
         // is dropped before any subsequent .await points.

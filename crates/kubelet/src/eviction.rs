@@ -14,6 +14,7 @@ use crate::backend::{ContainerBackend, ListContainersOptions, StatsOptions};
 use anyhow::Result;
 use rusternetes_common::resources::{Node, NodeCondition, Pod};
 use std::collections::HashMap;
+use std::path::Path;
 use tracing::{debug, info, warn};
 
 /// Eviction signals that can trigger pod eviction
@@ -495,9 +496,13 @@ fn parse_memory_value(value: &str) -> Option<u64> {
     }
 }
 
-/// Get node resource statistics
-/// Queries actual system resources using sysinfo crate
-pub fn get_node_stats() -> NodeStats {
+/// Get node resource statistics.
+///
+/// Disk and inode figures are for the filesystem that holds `nodefs`, the
+/// kubelet's volume directory, as upstream measures the filesystem of the
+/// kubelet's root directory. `/` can be a small read-only image that is
+/// always full and says nothing about the space pods use.
+pub fn get_node_stats(nodefs: &Path) -> NodeStats {
     use sysinfo::System;
 
     let mut sys = System::new_all();
@@ -507,23 +512,13 @@ pub fn get_node_stats() -> NodeStats {
     let memory_total_bytes = sys.total_memory();
     let memory_available_bytes = sys.available_memory();
 
-    // Get disk stats for root filesystem
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let (nodefs_available_bytes, nodefs_total_bytes) = if let Some(root_disk) = disks
-        .iter()
-        .find(|d| d.mount_point().to_str() == Some("/"))
-        .or_else(|| disks.iter().next())
-    {
-        (root_disk.available_space(), root_disk.total_space())
-    } else {
-        // Fallback if no disk found
-        (100 * 1024 * 1024 * 1024, 200 * 1024 * 1024 * 1024)
-    };
-
-    // Inode stats: not directly available from sysinfo, use estimates
-    // On most filesystems, 1 inode per ~16KB is common
-    let estimated_inodes_total = nodefs_total_bytes / 16384;
-    let estimated_inodes_free = nodefs_available_bytes / 16384;
+    let fs = filesystem_stats(nodefs).unwrap_or(FilesystemStats {
+        // Fallback when the filesystem cannot be read
+        available_bytes: 100 * 1024 * 1024 * 1024,
+        total_bytes: 200 * 1024 * 1024 * 1024,
+        inodes_free: 0,
+        inodes_total: 0,
+    });
 
     // PID stats: read from system or estimate
     let (pid_available, pid_total) = get_pid_stats();
@@ -531,13 +526,37 @@ pub fn get_node_stats() -> NodeStats {
     NodeStats {
         memory_available_bytes,
         memory_total_bytes,
-        nodefs_available_bytes,
-        nodefs_total_bytes,
-        nodefs_inodes_free: estimated_inodes_free,
-        nodefs_inodes_total: estimated_inodes_total,
+        nodefs_available_bytes: fs.available_bytes,
+        nodefs_total_bytes: fs.total_bytes,
+        nodefs_inodes_free: fs.inodes_free,
+        nodefs_inodes_total: fs.inodes_total,
         pid_available,
         pid_total,
     }
+}
+
+/// Space and inodes of one filesystem. Filesystems without fixed inode
+/// tables (btrfs) report no inodes at all; a percentage threshold on a total
+/// of 0 never trips.
+#[derive(Debug, PartialEq)]
+struct FilesystemStats {
+    available_bytes: u64,
+    total_bytes: u64,
+    inodes_free: u64,
+    inodes_total: u64,
+}
+
+/// Statistics of the filesystem holding `path`, or of its nearest existing
+/// ancestor when `path` itself does not exist yet.
+fn filesystem_stats(path: &Path) -> Option<FilesystemStats> {
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let stat = rustix::fs::statvfs(existing).ok()?;
+    Some(FilesystemStats {
+        available_bytes: stat.f_bavail.saturating_mul(stat.f_frsize),
+        total_bytes: stat.f_blocks.saturating_mul(stat.f_frsize),
+        inodes_free: stat.f_favail,
+        inodes_total: stat.f_files,
+    })
 }
 
 /// Get PID statistics
@@ -713,6 +732,23 @@ async fn get_container_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_figures_come_from_the_filesystem_of_the_volume_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = filesystem_stats(dir.path()).unwrap();
+        assert!(expected.total_bytes > 0);
+
+        // A volume directory the kubelet has not made yet is measured on the
+        // filesystem it will be made in.
+        let missing = dir.path().join("volumes/not-yet");
+        let measured = filesystem_stats(&missing).unwrap();
+        assert_eq!(measured.total_bytes, expected.total_bytes);
+        assert_eq!(measured.inodes_total, expected.inodes_total);
+
+        let stats = get_node_stats(&missing);
+        assert_eq!(stats.nodefs_total_bytes, expected.total_bytes);
+    }
 
     #[tokio::test]
     async fn pod_stats_count_only_the_pods_own_containers() {
