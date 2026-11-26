@@ -14,6 +14,18 @@ use std::time::Duration;
 use tokio::time;
 use tracing::{debug, error, info, warn};
 
+/// Where volumes go when their StorageClass names no `path` parameter.
+const DEFAULT_BASE_PATH: &str = "/tmp/rusternetes/dynamic-pvs";
+
+/// The directory under which the provisioner makes the volumes of `class`.
+fn base_path(class: Option<&StorageClass>) -> &str {
+    class
+        .and_then(|c| c.parameters.as_ref())
+        .and_then(|p| p.get("path"))
+        .map(|s| s.as_str())
+        .unwrap_or(DEFAULT_BASE_PATH)
+}
+
 pub struct DynamicProvisionerController<S: Storage> {
     storage: Arc<S>,
 }
@@ -274,6 +286,15 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
                     continue;
                 }
             }
+            // Only a directory this provisioner made: an annotated volume
+            // can name any path, and the directory goes with the volume.
+            if !self.made_here(&pv, &host_path.path).await {
+                warn!(
+                    "Released PV {} names {}, which is not a directory this provisioner made; leaving it",
+                    pv.metadata.name, host_path.path
+                );
+                continue;
+            }
             match tokio::fs::remove_dir_all(&host_path.path).await {
                 Ok(()) => {}
                 // Another host's path (a split control plane) or already gone.
@@ -292,6 +313,22 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
                 Err(e) => warn!("Cannot delete released PV {}: {}", pv.metadata.name, e),
             }
         }
+    }
+
+    /// Whether `path` is where this provisioner puts the directory of `pv`:
+    /// `<base>/<pv name>`, with the base of the volume's StorageClass (or the
+    /// default base, when the class is gone).
+    async fn made_here(&self, pv: &PersistentVolume, path: &str) -> bool {
+        let class = match &pv.spec.storage_class_name {
+            Some(name) => self
+                .storage
+                .get::<StorageClass>(&build_key("storageclasses", None, name))
+                .await
+                .ok(),
+            None => None,
+        };
+        std::path::Path::new(path)
+            == std::path::Path::new(base_path(class.as_ref())).join(&pv.metadata.name)
     }
 
     fn is_provisioner_supported(&self, provisioner: &str) -> bool {
@@ -322,12 +359,7 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
         capacity.insert("storage".to_string(), requested_storage.clone());
 
         // Determine the path for the volume
-        let base_path = storage_class
-            .parameters
-            .as_ref()
-            .and_then(|p| p.get("path"))
-            .map(|s| s.as_str())
-            .unwrap_or("/tmp/rusternetes/dynamic-pvs");
+        let base_path = base_path(Some(storage_class));
 
         let volume_path = format!("{}/{}", base_path, pv_name);
 
@@ -553,23 +585,19 @@ mod tests {
         assert!(!controller.is_provisioner_supported("kubernetes.io/aws-ebs"));
     }
 
-    #[tokio::test]
-    async fn test_create_pv_for_pvc() {
-        // Use MemoryStorage for testing
-        let storage = Arc::new(MemoryStorage::new());
-        let controller = DynamicProvisionerController::new(storage);
-
+    fn claim(name: &str, uid: &str) -> PersistentVolumeClaim {
         let mut requests = HashMap::new();
         requests.insert("storage".to_string(), "5Gi".to_string());
 
-        let pvc = PersistentVolumeClaim {
+        PersistentVolumeClaim {
             type_meta: TypeMeta {
                 kind: "PersistentVolumeClaim".to_string(),
                 api_version: "v1".to_string(),
             },
             metadata: {
-                let mut meta = ObjectMeta::new("test-pvc");
+                let mut meta = ObjectMeta::new(name);
                 meta.namespace = Some("default".to_string());
+                meta.uid = uid.to_string();
                 meta
             },
             spec: rusternetes_common::resources::PersistentVolumeClaimSpec {
@@ -597,30 +625,41 @@ mod tests {
                 current_volume_attributes_class_name: None,
                 modify_volume_status: None,
             }),
-        };
+        }
+    }
 
-        let storage_class = StorageClass {
+    fn class(path: Option<&std::path::Path>) -> StorageClass {
+        StorageClass {
             type_meta: TypeMeta {
                 kind: "StorageClass".to_string(),
                 api_version: "storage.k8s.io/v1".to_string(),
             },
             metadata: ObjectMeta::new("fast"),
             provisioner: "rusternetes.io/hostpath".to_string(),
-            parameters: None,
+            parameters: path
+                .map(|p| HashMap::from([("path".to_string(), p.to_string_lossy().into_owned())])),
             reclaim_policy: Some(PersistentVolumeReclaimPolicy::Delete),
             volume_binding_mode: None,
             allowed_topologies: None,
             allow_volume_expansion: None,
             mount_options: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_pv_for_pvc() {
+        // Use MemoryStorage for testing
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = DynamicProvisionerController::new(storage);
+        let pvc = claim("test-pvc", "0b6f0c3e");
 
         let pv = controller
-            .create_pv_for_pvc(&storage_class, &pvc, "pvc-default-test-pvc")
+            .create_pv_for_pvc(&class(None), &pvc, "pvc-0b6f0c3e")
             .await
             .unwrap();
 
         // Verify PV metadata
-        assert_eq!(pv.metadata.name, "pvc-default-test-pvc");
+        assert_eq!(pv.metadata.name, "pvc-0b6f0c3e");
         assert_eq!(pv.spec.storage_class_name, Some("fast".to_string()));
         assert_eq!(pv.spec.capacity.get("storage"), Some(&"5Gi".to_string()));
         assert_eq!(
@@ -642,7 +681,7 @@ mod tests {
             .host_path
             .as_ref()
             .expect("Expected HostPath volume source");
-        assert_eq!(hp.path, "/tmp/rusternetes/dynamic-pvs/pvc-default-test-pvc");
+        assert_eq!(hp.path, "/tmp/rusternetes/dynamic-pvs/pvc-0b6f0c3e");
         assert_eq!(hp.r#type, Some(HostPathType::DirectoryOrCreate));
 
         // Verify labels
@@ -661,5 +700,99 @@ mod tests {
             annotations.get("pv.kubernetes.io/provisioned-by"),
             Some(&"rusternetes.io/hostpath".to_string())
         );
+    }
+
+    /// A released volume whose directory is where the provisioner puts it
+    /// loses both; one that names any other directory keeps both.
+    #[tokio::test]
+    async fn reclaim_deletes_only_directories_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("pvs");
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = DynamicProvisionerController::new(storage.clone());
+        let class = class(Some(&base));
+        storage
+            .create(&build_key("storageclasses", None, "fast"), &class)
+            .await
+            .unwrap();
+
+        // Made by the provisioner for a claim that is gone.
+        let own = controller
+            .create_pv_for_pvc(&class, &claim("gone", "1111"), "pvc-1111")
+            .await
+            .unwrap();
+        let own_dir = base.join("pvc-1111");
+        std::fs::create_dir_all(&own_dir).unwrap();
+        std::fs::write(own_dir.join("data"), "x").unwrap();
+        storage
+            .create(&build_key("persistentvolumes", None, "pvc-1111"), &own)
+            .await
+            .unwrap();
+
+        // The same annotations, but naming a directory somewhere else.
+        let mut foreign = controller
+            .create_pv_for_pvc(&class, &claim("other", "2222"), "pvc-2222")
+            .await
+            .unwrap();
+        let foreign_dir = root.path().join("precious");
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+        foreign.spec.host_path.as_mut().unwrap().path = foreign_dir.to_string_lossy().into_owned();
+        storage
+            .create(&build_key("persistentvolumes", None, "pvc-2222"), &foreign)
+            .await
+            .unwrap();
+
+        controller.reclaim_released().await;
+
+        assert!(
+            !own_dir.exists(),
+            "the provisioner's own directory is deleted"
+        );
+        assert!(storage
+            .get::<PersistentVolume>(&build_key("persistentvolumes", None, "pvc-1111"))
+            .await
+            .is_err());
+        assert!(foreign_dir.exists(), "a directory it did not make is kept");
+        assert!(storage
+            .get::<PersistentVolume>(&build_key("persistentvolumes", None, "pvc-2222"))
+            .await
+            .is_ok());
+    }
+
+    /// A claim that still exists, with the uid the volume was made for,
+    /// keeps its volume.
+    #[tokio::test]
+    async fn reclaim_keeps_a_bound_claims_volume() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("pvs");
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = DynamicProvisionerController::new(storage.clone());
+        let class = class(Some(&base));
+        storage
+            .create(&build_key("storageclasses", None, "fast"), &class)
+            .await
+            .unwrap();
+        let pvc = claim("live", "3333");
+        storage
+            .create(
+                &build_key("persistentvolumeclaims", Some("default"), "live"),
+                &pvc,
+            )
+            .await
+            .unwrap();
+        let pv = controller
+            .create_pv_for_pvc(&class, &pvc, "pvc-3333")
+            .await
+            .unwrap();
+        let dir = base.join("pvc-3333");
+        std::fs::create_dir_all(&dir).unwrap();
+        storage
+            .create(&build_key("persistentvolumes", None, "pvc-3333"), &pv)
+            .await
+            .unwrap();
+
+        controller.reclaim_released().await;
+
+        assert!(dir.exists());
     }
 }
