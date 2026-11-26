@@ -22,6 +22,8 @@ use tracing::{debug, error, info, warn};
 use crate::cni::CniRuntime;
 
 /// Label on a pod's pause container naming the pod instance it serves.
+/// Set by the dynamic provisioner on the volumes it makes.
+const PROVISIONED_BY_ANNOTATION: &str = "pv.kubernetes.io/provisioned-by";
 const POD_UID_LABEL: &str = "io.kubernetes.pod.uid";
 
 /// Whether a container belongs to the pod with `uid`. Containers are named
@@ -3496,6 +3498,56 @@ impl ContainerRuntime {
         Ok(volume_dir)
     }
 
+    /// The pod's volumes whose files belong to the host rather than to the
+    /// cluster: hostPath volumes, and claims bound to a volume that the
+    /// dynamic provisioner did not make (a static PersistentVolume can name
+    /// any directory). The runtime mounts these without relabelling them.
+    /// A claim whose volume cannot be read counts as the host's.
+    async fn host_owned_volumes(&self, pod: &Pod) -> std::collections::HashSet<String> {
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let volumes = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.volumes.as_deref())
+            .unwrap_or_default();
+        let mut owned = std::collections::HashSet::new();
+        for volume in volumes {
+            let host_owned = if volume.host_path.is_some() {
+                true
+            } else if let Some(claim) = &volume.persistent_volume_claim {
+                !self.provisioned_claim(namespace, &claim.claim_name).await
+            } else {
+                false
+            };
+            if host_owned {
+                owned.insert(volume.name.clone());
+            }
+        }
+        owned
+    }
+
+    /// Whether the claim is bound to a volume the dynamic provisioner made.
+    async fn provisioned_claim(&self, namespace: &str, claim_name: &str) -> bool {
+        let Some(storage) = &self.storage else {
+            return false;
+        };
+        let pvc_key = build_key("persistentvolumeclaims", Some(namespace), claim_name);
+        let Ok(pvc) = storage.get::<PersistentVolumeClaim>(&pvc_key).await else {
+            return false;
+        };
+        let Some(pv_name) = pvc.spec.volume_name else {
+            return false;
+        };
+        let pv_key = build_key("persistentvolumes", None, &pv_name);
+        let Ok(pv) = storage.get::<PersistentVolume>(&pv_key).await else {
+            return false;
+        };
+        pv.metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.contains_key(PROVISIONED_BY_ANNOTATION))
+    }
+
     pub async fn start_container(
         &self,
         pod: &Pod,
@@ -4020,22 +4072,11 @@ impl ContainerRuntime {
         // Build volume bindings
         let mut binds = Vec::new();
         let mut tmpfs_mounts: HashMap<String, String> = HashMap::new();
-        // hostPath volumes: the host's own files, which a runtime must not
-        // relabel (an SELinux `:z` would rewrite the labels of whatever the
-        // pod names, `/etc` included).
+        // The host's own files, which a runtime must not relabel (an SELinux
+        // `:z` would rewrite the labels of whatever the pod names, `/etc`
+        // included).
         let mut docker_vol_mounts: Vec<Mount> = Vec::new();
-        let host_path_volumes: std::collections::HashSet<String> = pod
-            .spec
-            .as_ref()
-            .and_then(|s| s.volumes.as_ref())
-            .map(|volumes| {
-                volumes
-                    .iter()
-                    .filter(|v| v.host_path.is_some())
-                    .map(|v| v.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let host_path_volumes = self.host_owned_volumes(pod).await;
 
         // Identify which volumes are emptyDir (should use tmpfs)
         let empty_dir_volumes: std::collections::HashSet<String> = pod
@@ -11930,6 +11971,69 @@ mod backend_tests {
             "{:?}",
             backend.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_clusters_own_volumes_are_relabelled() {
+        use rusternetes_common::resources::{PersistentVolume, PersistentVolumeClaim, Pod};
+        use rusternetes_storage::{build_key, Storage};
+        let storage = Arc::new(rusternetes_storage::StorageBackend::Memory(Arc::new(
+            rusternetes_storage::MemoryStorage::new(),
+        )));
+        for (claim, volume, annotations) in [
+            ("static-claim", "static-pv", serde_json::json!({})),
+            (
+                "dynamic-claim",
+                "pvc-1234",
+                serde_json::json!({"pv.kubernetes.io/provisioned-by": "rusternetes.io/hostpath"}),
+            ),
+        ] {
+            let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": claim, "namespace": "default"},
+                "spec": {"volumeName": volume}
+            }))
+            .unwrap();
+            storage
+                .create(
+                    &build_key("persistentvolumeclaims", Some("default"), claim),
+                    &pvc,
+                )
+                .await
+                .unwrap();
+            let pv: PersistentVolume = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": volume, "annotations": annotations},
+                "spec": {
+                    "capacity": {"storage": "1Gi"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "hostPath": {"path": "/somewhere"}
+                }
+            }))
+            .unwrap();
+            storage
+                .create(&build_key("persistentvolumes", None, volume), &pv)
+                .await
+                .unwrap();
+        }
+        let (runtime, _v) = runtime_with(Arc::new(FakeBackend::new("fake"))).await;
+        let runtime = runtime.with_storage(storage);
+
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "web", "namespace": "default", "uid": "u"},
+            "spec": {
+                "containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [
+                    {"name": "host", "hostPath": {"path": "/etc"}},
+                    {"name": "static", "persistentVolumeClaim": {"claimName": "static-claim"}},
+                    {"name": "dynamic", "persistentVolumeClaim": {"claimName": "dynamic-claim"}},
+                    {"name": "missing", "persistentVolumeClaim": {"claimName": "no-such-claim"}},
+                    {"name": "scratch", "emptyDir": {}}
+                ]
+            }
+        }))
+        .unwrap();
+        let mut owned: Vec<_> = runtime.host_owned_volumes(&pod).await.into_iter().collect();
+        owned.sort();
+        assert_eq!(owned, vec!["host", "missing", "static"]);
     }
 
     #[tokio::test]
