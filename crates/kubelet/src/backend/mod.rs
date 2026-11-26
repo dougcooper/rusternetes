@@ -3,14 +3,17 @@
 //! [`ContainerRuntime`](crate::runtime::ContainerRuntime) holds pod logic
 //! (volumes, probes, init containers, networking decisions) and talks to the
 //! machine only through [`ContainerBackend`]. Docker and Podman via bollard
-//! are one implementation, [`DockerBackend`].
+//! are one implementation, [`DockerBackend`]. [`Owned`] narrows any backend
+//! to the containers one kubelet made.
 
 mod docker;
 #[cfg(test)]
 pub(crate) mod fake;
+mod owned;
 mod types;
 
 pub use docker::DockerBackend;
+pub use owned::{owner, Owned};
 pub use types::*;
 
 use anyhow::Result;

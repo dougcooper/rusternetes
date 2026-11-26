@@ -383,6 +383,14 @@ impl ContainerRuntime {
         &self.volumes_base_path
     }
 
+    /// Only see and clean up the containers this kubelet made: see
+    /// [`crate::backend::Owned`].
+    pub fn owned_by(mut self, node_name: &str) -> Self {
+        let owner = crate::backend::owner(node_name, &self.volumes_base_path);
+        self.backend = Arc::new(crate::backend::Owned::new(self.backend, owner));
+        self
+    }
+
     pub fn with_storage(mut self, storage: Arc<rusternetes_storage::StorageBackend>) -> Self {
         self.storage = Some(storage);
         self

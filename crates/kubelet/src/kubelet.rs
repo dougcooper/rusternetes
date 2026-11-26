@@ -103,6 +103,7 @@ impl Kubelet {
             pod_prefer_cluster_dns,
         )
         .await?
+        .owned_by(&node_name)
         .with_storage(storage.clone());
 
         Ok(Self {
