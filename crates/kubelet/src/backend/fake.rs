@@ -17,6 +17,8 @@ pub(crate) struct FakeContainer {
     pub created: i64,
     pub exit_code: Option<i64>,
     pub config: ContainerConfig,
+    /// What a stats sample reports as memory usage.
+    pub memory: u64,
 }
 
 #[derive(Default)]
@@ -55,6 +57,7 @@ impl FakeBackend {
                 created,
                 exit_code: (state == "exited").then_some(0),
                 config: ContainerConfig::default(),
+                memory: 0,
             },
         );
     }
@@ -66,6 +69,17 @@ impl FakeBackend {
         st.containers.get_mut(name).unwrap().config.labels = Some(std::collections::HashMap::from(
             [("io.kubernetes.pod.uid".to_string(), pod_uid.to_string())],
         ));
+    }
+
+    /// Make stats samples of `name` report `bytes` of memory.
+    pub fn set_memory(&self, name: &str, bytes: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .containers
+            .get_mut(name)
+            .unwrap()
+            .memory = bytes;
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -137,6 +151,7 @@ impl ContainerBackend for FakeBackend {
                 created: chrono::Utc::now().timestamp(),
                 exit_code: None,
                 config,
+                memory: 0,
             },
         );
         Ok(id)
@@ -243,10 +258,19 @@ impl ContainerBackend for FakeBackend {
 
     fn stats<'a>(
         &'a self,
-        _name: &'a str,
+        name: &'a str,
         _options: StatsOptions,
     ) -> BackendStream<'a, ContainerStats> {
-        futures::stream::empty().boxed()
+        let st = self.state.lock().unwrap();
+        let sample = st
+            .containers
+            .iter()
+            .find(|(n, c)| n.as_str() == name || c.id == name)
+            .map(|(_, c)| ContainerStats {
+                memory_usage: Some(c.memory),
+                ..Default::default()
+            });
+        futures::stream::iter(sample.map(Ok)).boxed()
     }
 
     async fn create_exec(&self, name: &str, options: CreateExecOptions) -> Result<String> {

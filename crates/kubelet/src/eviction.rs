@@ -614,9 +614,8 @@ async fn get_pod_stats_async(
 
         if let Some(spec) = &pod.spec {
             for container in &spec.containers {
-                // Container name in runtime format: k8s_<container>_<pod>_<namespace>_<uid>_<attempt>
-                // For simplicity, we'll try to find containers by pod name prefix
-                let container_name = format!("k8s_{}_{}_", container.name, pod_name);
+                // The kubelet names a pod's containers `<pod>_<container>`.
+                let container_name = format!("{}_{}", pod_name, container.name);
 
                 // Try to get container stats
                 match get_container_stats(backend, &container_name).await {
@@ -655,11 +654,12 @@ async fn get_pod_stats_async(
 /// Get resource stats for a single container
 async fn get_container_stats(
     backend: &dyn ContainerBackend,
-    container_name_prefix: &str,
+    container_name: &str,
 ) -> Result<(u64, u64)> {
-    // List all containers and find one matching our prefix
+    // A name filter matches anywhere in the name, so `web_app` also finds
+    // `my-web_app`: keep only the container with exactly this name.
     let mut filters = HashMap::new();
-    filters.insert("name".to_string(), vec![container_name_prefix.to_string()]);
+    filters.insert("name".to_string(), vec![container_name.to_string()]);
 
     let options = ListContainersOptions {
         filters,
@@ -667,13 +667,16 @@ async fn get_container_stats(
     };
 
     let containers = backend.list_containers(options).await?;
-
-    if containers.is_empty() {
+    let Some(container) = containers.iter().find(|c| {
+        c.names
+            .iter()
+            .flatten()
+            .any(|n| n.trim_start_matches('/') == container_name)
+    }) else {
         return Ok((0, 0));
-    }
+    };
 
-    // Get the first matching container
-    let container_id = &containers[0]
+    let container_id = &container
         .id
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Container has no ID"))?;
@@ -710,6 +713,26 @@ async fn get_container_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pod_stats_count_only_the_pods_own_containers() {
+        let backend = crate::backend::fake::FakeBackend::new("docker");
+        backend.add("web_app", "running", 1);
+        backend.add("my-web_app", "running", 1);
+        backend.set_memory("web_app", 100);
+        backend.set_memory("my-web_app", 5000);
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"containers": [{"name": "app", "image": "busybox"}]}
+        }))
+        .unwrap();
+
+        let stats = get_pod_stats(&backend, &[pod]).await;
+
+        assert_eq!(stats["default/web"].memory_usage_bytes, 100);
+    }
 
     #[test]
     fn test_parse_memory_value() {
