@@ -5,7 +5,9 @@
 //! thing at a time, each with its own failure message: a readiness probe
 //! and `localhost` inside a pod, a hostPath, pod-to-pod traffic, a claim that
 //! keeps its data, `exec` and `logs`, a pod deleted and re-created under the
-//! same name, and (when asked) a pull from a plain-HTTP local registry.
+//! same name next to a pod whose name ends like it, a claim's volume
+//! reclaimed once the claim is deleted, and (when asked) a pull from a
+//! plain-HTTP local registry.
 //!
 //! It is ignored by default because it needs a container runtime and
 //! `kubectl` on `PATH`:
@@ -24,7 +26,9 @@
 //!
 //! At the end it deletes the test's pods and checks that the node removes
 //! their containers (found by the `io.kubernetes.pod.uid` label the kubelet
-//! sets), removing any it left behind.
+//! sets), removing any it left behind. An exited container the test makes
+//! before the node starts, named like a pod's, must still be there: the node
+//! only touches containers it made.
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -50,11 +54,21 @@ fn a_rootless_node_runs_a_workload() {
         .unwrap_or_else(|| {
             std::env::temp_dir().join(format!("rusternetes-smoke-{}", std::process::id()))
         });
+    let bystander = match make_bystander() {
+        Ok(name) => name,
+        Err(error) => panic!("{error:#}"),
+    };
     let cluster = match Cluster::start(&root) {
         Ok(cluster) => cluster,
-        Err(error) => panic!("{error:#}\n(test directory: {})", root.display()),
+        Err(error) => {
+            let _ = remove_container(&bystander);
+            panic!("{error:#}\n(test directory: {})", root.display())
+        }
     };
-    let result = checks(&cluster).and(cluster.stop());
+    let result = checks(&cluster).and(cluster.stop()).and(step(
+        "the node leaves alone a container it did not make",
+        || bystander_survived(&bystander),
+    ));
     match result {
         Ok(()) if std::env::var_os("RUSTERNETES_SMOKE_KEEP").is_none() => {
             let _ = std::fs::remove_dir_all(&root);
@@ -133,8 +147,50 @@ fn checks(cluster: &Cluster) -> Result<()> {
         )
     })?;
 
+    step("a deleted claim's provisioned volume is reclaimed", || {
+        let volume =
+            cluster.kubectl(&["get", "pvc", "data", "-o", "jsonpath={.spec.volumeName}"])?;
+        let path = PathBuf::from(cluster.kubectl(&[
+            "get",
+            "pv",
+            &volume,
+            "-o",
+            "jsonpath={.spec.hostPath.path}",
+        ])?);
+        if !path.is_dir() {
+            bail!("volume {volume} has no directory at {}", path.display());
+        }
+        cluster.kubectl(&[
+            "delete",
+            "pod",
+            "claim-writer",
+            "claim-reader",
+            "--wait=true",
+            "--timeout=60s",
+        ])?;
+        cluster.kubectl(&["delete", "pvc", "data", "--wait=true", "--timeout=60s"])?;
+        wait_until(
+            &format!("volume {volume} to be reclaimed"),
+            Duration::from_secs(90),
+            || {
+                let gone = cluster
+                    .kubectl(&["get", "pv", &volume, "--ignore-not-found", "-o", "name"])?
+                    .trim()
+                    .is_empty();
+                Ok(gone && !path.exists())
+            },
+        )
+    })?;
+
     step("a pod deleted and re-created under its name starts", || {
-        let before = cluster.kubectl(&["get", "pod", "web", "-o", "jsonpath={.metadata.uid}"])?;
+        // my-web's containers start with "my-web_", which ends like web's
+        // "web_": re-creating web must leave it alone.
+        cluster.apply(&sleeper_pod("my-web"))?;
+        cluster.wait_ready("my-web")?;
+        let uid_of =
+            |pod: &str| cluster.kubectl(&["get", "pod", pod, "-o", "jsonpath={.metadata.uid}"]);
+        let neighbour = uid_of("my-web")?;
+        let before = uid_of("web")?;
         // web ignores SIGTERM, so its old container is still stopping when
         // the new pod arrives: the node must tell the two apart.
         cluster.kubectl(&["delete", "pod", "web", "--wait=true", "--timeout=60s"])?;
@@ -145,7 +201,13 @@ fn checks(cluster: &Cluster) -> Result<()> {
             bail!("web still has its old uid {before}");
         }
         let body = cluster.exec("web", &["wget", "-qO-", "http://localhost:8080/"])?;
-        expect_text(&body, "hello-web", "the re-created web's page")
+        expect_text(&body, "hello-web", "the re-created web's page")?;
+        let status = cluster.pod_status("my-web")?;
+        let restarts = &status["containerStatuses"][0]["restartCount"];
+        if uid_of("my-web")? != neighbour || restarts != 0 {
+            bail!("re-creating web disturbed my-web: {status}");
+        }
+        cluster.wait_ready("my-web")
     })?;
 
     match std::env::var("RUSTERNETES_SMOKE_REGISTRY_IMAGE") {
@@ -397,11 +459,7 @@ current-context: smoke
         // Remove what is left, a pod's sandbox last: the others join it.
         left.sort_by_key(|name| name.ends_with("_pause"));
         for name in &left {
-            let _ = Command::new(runtime_cli())
-                .args(["rm", "-f", "-t", "0", name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = remove_container(name);
         }
         deleted.context("cannot delete the test namespace")?;
         removed.with_context(|| {
@@ -528,6 +586,48 @@ fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> Result<bo
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// An exited container named the way the kubelet names a pod's, which the
+/// node did not make.
+fn make_bystander() -> Result<String> {
+    let name = format!("smoke-bystander-{}_main", std::process::id());
+    let output = Command::new(runtime_cli())
+        .args(["run", "--name", &name, BUSYBOX, "true"])
+        .output()
+        .context("cannot run the container runtime's client")?;
+    if !output.status.success() {
+        bail!(
+            "cannot make the container {name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(name)
+}
+
+fn bystander_survived(name: &str) -> Result<()> {
+    let output = Command::new(runtime_cli())
+        .args(["ps", "-a", "--format", "{{.Names}}"])
+        .output()
+        .context("cannot list the runtime's containers")?;
+    let there = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line == name);
+    remove_container(name)?;
+    if !there {
+        bail!("the node removed {name}, which it did not make");
+    }
+    Ok(())
+}
+
+fn remove_container(name: &str) -> Result<()> {
+    Command::new(runtime_cli())
+        .args(["rm", "-f", "-t", "0", name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("cannot run the container runtime's client")?;
+    Ok(())
 }
 
 /// The command line client of the container runtime the node uses.
