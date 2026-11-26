@@ -2,8 +2,9 @@
 //!
 //! It starts the `rusternetes` binary as its own user with the Docker API
 //! of rootless Podman (or Docker) as the container runtime, then checks one
-//! thing at a time, each with its own failure message: a readiness probe
-//! and `localhost` inside a pod, a hostPath, pod-to-pod traffic, a claim that
+//! thing at a time, each with its own failure message: HTTP and TCP probes
+//! and `localhost` inside a pod, port-forward to a pod, a hostPath,
+//! pod-to-pod traffic, a claim that
 //! keeps its data, `exec` and `logs`, a pod deleted and re-created under the
 //! same name next to a pod whose name ends like it, a claim's volume
 //! reclaimed once the claim is deleted, and (when asked) a pull from a
@@ -24,6 +25,9 @@
 //! `RUSTERNETES_SMOKE_ROOT` sets the test directory and
 //! `RUSTERNETES_SMOKE_KEEP=1` keeps it; it is also kept when a check fails.
 //!
+//! Port-forward is checked with the `v4.channel.k8s.io` WebSocket protocol:
+//! upstream `kubectl port-forward` speaks SPDY, which rusternetes does not.
+//!
 //! At the end it deletes the test's pods and checks that the node removes
 //! their containers (found by the `io.kubernetes.pod.uid` label the kubelet
 //! sets), removing any it left behind. An exited container the test makes
@@ -38,6 +42,7 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const NAMESPACE: &str = "rusternetes-smoke";
@@ -83,10 +88,17 @@ fn a_rootless_node_runs_a_workload() {
 
 fn checks(cluster: &Cluster) -> Result<()> {
     step(
-        "a readiness probe passes and localhost resolves in a pod",
+        "HTTP and TCP probes pass and localhost resolves in a pod",
         || {
             cluster.apply(&web_pod())?;
             cluster.wait_ready("web")?;
+            // The liveness probe fails three times in three seconds when the
+            // node cannot reach the pod's address: give it that long.
+            std::thread::sleep(Duration::from_secs(4));
+            let status = cluster.pod_status("web")?;
+            if status["containerStatuses"][0]["restartCount"] != 0 {
+                bail!("web restarted: its TCP liveness probe failed: {status}");
+            }
             let hosts = cluster.exec("web", &["cat", "/etc/hosts"])?;
             if !hosts.contains("localhost") {
                 bail!("/etc/hosts in the pod has no localhost entry:\n{hosts}");
@@ -94,6 +106,11 @@ fn checks(cluster: &Cluster) -> Result<()> {
             Ok(())
         },
     )?;
+
+    step("port-forward reaches a pod", || {
+        let body = cluster.port_forward_get("web", 8080)?;
+        expect_text(&body, "hello-web", "the page fetched through port-forward")
+    })?;
 
     step("a pod reaches another by its pod IP", || {
         cluster.apply(&sleeper_pod("client"))?;
@@ -276,8 +293,12 @@ spec:
     imagePullPolicy: IfNotPresent
     command: [sh, -c, "mkdir -p /www && echo hello-web > /www/index.html && exec httpd -f -p 8080 -h /www"]
     readinessProbe:
-      exec: {{command: [wget, -qO-, "http://localhost:8080/"]}}
+      httpGet: {{path: /, port: 8080}}
       periodSeconds: 1
+    livenessProbe:
+      tcpSocket: {{port: 8080}}
+      periodSeconds: 1
+      failureThreshold: 3
 "#
     )
 }
@@ -330,6 +351,7 @@ spec:
 struct Cluster {
     root: PathBuf,
     kubeconfig: PathBuf,
+    api_port: u16,
     node: Child,
     /// Every pod the test waited on, by uid, to find their containers later.
     pods: RefCell<BTreeSet<String>>,
@@ -390,6 +412,7 @@ current-context: smoke
         let mut cluster = Self {
             root: root.to_path_buf(),
             kubeconfig,
+            api_port: port,
             node,
             pods: RefCell::default(),
         };
@@ -508,6 +531,25 @@ current-context: smoke
     fn apply(&self, manifest: &str) -> Result<()> {
         self.kubectl_with_input(&["apply", "-f", "-"], Some(manifest))
             .map(drop)
+    }
+
+    /// Fetch `/` from `port` of `pod` through the API server's port-forward.
+    ///
+    /// This speaks the `v4.channel.k8s.io` WebSocket protocol the API server
+    /// serves: upstream `kubectl port-forward` needs SPDY, which rusternetes
+    /// does not speak.
+    fn port_forward_get(&self, pod: &str, port: u16) -> Result<String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                port_forward_get(self.api_port, pod, port),
+            )
+            .await
+            .context("port-forward timed out")?
+        })
     }
 
     fn exec(&self, pod: &str, command: &[&str]) -> Result<String> {
@@ -669,4 +711,129 @@ fn containers_of(pods: &BTreeSet<String>) -> Result<Vec<String>> {
         );
     }
     Ok(names)
+}
+
+/// Send one HTTP/1.0 request to `port` of `pod` over a port-forward WebSocket
+/// and return what came back on the port's data channel.
+async fn port_forward_get(api_port: u16, pod: &str, port: u16) -> Result<String> {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", api_port)).await?;
+    let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+        .connect("localhost".try_into()?, tcp)
+        .await
+        .context("TLS handshake with the API server")?;
+
+    let mut request = format!(
+        "wss://127.0.0.1:{api_port}/api/v1/namespaces/{NAMESPACE}/pods/{pod}/portforward?ports={port}"
+    )
+    .into_client_request()?;
+    let headers = request.headers_mut();
+    headers.insert("Sec-WebSocket-Protocol", "v4.channel.k8s.io".parse()?);
+    headers.insert("Authorization", "Bearer dev".parse()?);
+    let (mut socket, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .context("cannot open the port-forward WebSocket")?;
+
+    // Channel 0 carries the port's data and channel 1 its errors. The first
+    // frame on each names the port.
+    let mut announced = [false; 2];
+    let mut data = Vec::new();
+    let mut errors = String::new();
+    let mut sent = false;
+    while let Some(message) = socket.next().await {
+        let frame = match message? {
+            Message::Binary(frame) => frame,
+            Message::Close(_) => break,
+            _ => continue,
+        };
+        let Some((&channel, payload)) = frame.split_first() else {
+            continue;
+        };
+        let channel = usize::from(channel);
+        if channel > 1 {
+            bail!("port-forward sent a frame on channel {channel}");
+        }
+        if !announced[channel] {
+            announced[channel] = true;
+            if payload != port.to_le_bytes() {
+                bail!("port-forward named port {payload:?} on channel {channel}");
+            }
+        } else if channel == 0 {
+            data.extend_from_slice(payload);
+        } else {
+            errors.push_str(&String::from_utf8_lossy(payload));
+        }
+        if announced == [true, true] && !sent {
+            sent = true;
+            let mut request = vec![0];
+            request.extend_from_slice(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n");
+            socket.send(Message::Binary(request)).await?;
+        }
+    }
+    if !errors.is_empty() {
+        bail!("port-forward reported: {errors}");
+    }
+    if !sent {
+        bail!("port-forward closed before it named the port");
+    }
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+/// Accepts the node's self-signed certificate, as `insecure-skip-tls-verify`
+/// does in the kubeconfig.
+#[derive(Debug)]
+struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
