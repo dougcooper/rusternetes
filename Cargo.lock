@@ -3739,6 +3739,7 @@ dependencies = [
  "rusternetes-kubelet",
  "rusternetes-scheduler",
  "rusternetes-storage",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
