@@ -24,7 +24,7 @@ use rusternetes_common::observability::MetricsRegistry;
 use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{info, warn, Level};
+use tracing::{error, info, warn, Level};
 
 #[derive(Parser, Debug)]
 #[command(name = "rusternetes-kubelet")]
@@ -251,8 +251,21 @@ async fn run() -> Result<()> {
             )
             .route("/exec/:container_id", post(handle_exec));
 
-        let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
-        axum::serve(listener, app).await.unwrap();
+        // A busy port (another kubelet, or k3s, on 10250) must not take the
+        // node down, but it must not pass unnoticed either.
+        let listener = match tokio::net::TcpListener::bind(&metrics_addr).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                error!(
+                    "Kubelet metrics server cannot listen on {}: {}; /metrics and /configz are unavailable",
+                    metrics_addr, e
+                );
+                return;
+            }
+        };
+        if let Err(e) = axum::serve(listener, app).await {
+            error!("Kubelet metrics server on {} stopped: {}", metrics_addr, e);
+        }
     });
 
     // Create and run kubelet

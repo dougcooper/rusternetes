@@ -12,7 +12,7 @@ pub use kubelet::PodWorkerState;
 use config::KubeletConfiguration;
 use rusternetes_storage::{Storage, StorageBackend};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{error, info};
 
 /// Configuration for the kubelet component.
 pub struct KubeletConfig {
@@ -105,8 +105,21 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow:
                 "/configz",
                 get(|| async move { Json(kubelet_config_clone.as_ref().clone()) }),
             );
-        let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
-        axum::serve(listener, app).await.unwrap();
+        // A busy port (another kubelet, or k3s, on 10250) must not take the
+        // node down, but it must not pass unnoticed either.
+        let listener = match tokio::net::TcpListener::bind(&metrics_addr).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                error!(
+                    "Kubelet metrics server cannot listen on {}: {}; /metrics and /configz are unavailable",
+                    metrics_addr, e
+                );
+                return;
+            }
+        };
+        if let Err(e) = axum::serve(listener, app).await {
+            error!("Kubelet metrics server on {} stopped: {}", metrics_addr, e);
+        }
     });
 
     let k = Arc::new(
