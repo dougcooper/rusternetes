@@ -4,11 +4,11 @@
 //! of rootless Podman (or Docker) as the container runtime, then checks one
 //! thing at a time, each with its own failure message: HTTP and TCP probes
 //! and `localhost` inside a pod, port-forward to a pod, a UDP host port
-//! answered both ways, a hostPath, pod-to-pod traffic, a claim that
-//! keeps its data, `exec` and `logs`, a pod deleted and re-created under the
-//! same name next to a pod whose name ends like it, a claim's volume
-//! reclaimed once the claim is deleted, and (when asked) a pull from a
-//! plain-HTTP local registry.
+//! answered both ways, a hostPath, pod-to-pod traffic, `exec` with stdin, a
+//! claim that keeps its data, `exec` and `logs`, a pod deleted and
+//! re-created under the same name next to a pod whose name ends like it, a
+//! claim's volume reclaimed once the claim is deleted, and (when asked) a
+//! pull from a plain-HTTP local registry.
 //!
 //! It is ignored by default because it needs a container runtime and
 //! `kubectl` on `PATH`:
@@ -128,6 +128,11 @@ fn checks(cluster: &Cluster) -> Result<()> {
         let ip = cluster.pod_ip("web")?;
         let body = cluster.exec("client", &["wget", "-qO-", &format!("http://{ip}:8080/")])?;
         expect_text(&body, "hello-web", "the page served by web")
+    })?;
+
+    step("exec passes stdin through and ends it", || {
+        let counted = cluster.exec_with_stdin("client", &["wc", "-l"], "a\nb\nc\n")?;
+        expect_text(&counted, "3", "the line count of the input")
     })?;
 
     step(
@@ -605,6 +610,44 @@ current-context: smoke
             .await
             .context("port-forward timed out")?
         })
+    }
+
+    /// `kubectl exec -i` with `input` on stdin. A command that reads to the
+    /// end of its input only exits once the end of stdin reaches it, so a
+    /// lost end of stream shows up as a timeout rather than a hung test.
+    fn exec_with_stdin(&self, pod: &str, command: &[&str], input: &str) -> Result<String> {
+        let mut child = Command::new("kubectl")
+            .env("KUBECONFIG", &self.kubeconfig)
+            .args(["exec", "-i", pod, "--"])
+            .args(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("cannot run kubectl; is it on PATH?")?;
+        // Dropping the pipe after writing ends kubectl's stdin.
+        child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(input.as_bytes())?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait()?.is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("kubectl exec -i {pod} did not finish after its stdin ended");
+            }
+            std::thread::sleep(POLL);
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            bail!(
+                "kubectl exec -i {pod} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn exec(&self, pod: &str, command: &[&str]) -> Result<String> {
