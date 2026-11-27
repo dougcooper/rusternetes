@@ -3,8 +3,8 @@
 //! It starts the `rusternetes` binary as its own user with the Docker API
 //! of rootless Podman (or Docker) as the container runtime, then checks one
 //! thing at a time, each with its own failure message: HTTP and TCP probes
-//! and `localhost` inside a pod, port-forward to a pod, a hostPath,
-//! pod-to-pod traffic, a claim that
+//! and `localhost` inside a pod, port-forward to a pod, a UDP host port
+//! answered both ways, a hostPath, pod-to-pod traffic, a claim that
 //! keeps its data, `exec` and `logs`, a pod deleted and re-created under the
 //! same name next to a pod whose name ends like it, a claim's volume
 //! reclaimed once the claim is deleted, and (when asked) a pull from a
@@ -39,7 +39,7 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -111,6 +111,16 @@ fn checks(cluster: &Cluster) -> Result<()> {
         let body = cluster.port_forward_get("web", 8080)?;
         expect_text(&body, "hello-web", "the page fetched through port-forward")
     })?;
+
+    step(
+        "a UDP host port reaches a pod and carries its reply",
+        || {
+            let port = free_udp_port()?;
+            cluster.apply(&udp_echo_pod(port))?;
+            cluster.wait_ready("echo")?;
+            udp_exchange(port, Duration::from_secs(30))
+        },
+    )?;
 
     step("a pod reaches another by its pod IP", || {
         cluster.apply(&sleeper_pod("client"))?;
@@ -301,6 +311,51 @@ spec:
       failureThreshold: 3
 "#
     )
+}
+
+/// Answers each datagram on UDP 7500 with `pong`, published on the host at
+/// `host_port`. Busybox `nc` replies to the first sender and exits after a
+/// second of quiet, so the loop starts a fresh one for the next.
+fn udp_echo_pod(host_port: u16) -> String {
+    format!(
+        r#"apiVersion: v1
+kind: Pod
+metadata: {{name: echo}}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: main
+    image: {BUSYBOX}
+    imagePullPolicy: IfNotPresent
+    command: [sh, -c, "while true; do echo pong | nc -u -l -p 7500 -w 1; done"]
+    ports:
+    - {{containerPort: 7500, hostPort: {host_port}, protocol: UDP}}
+"#
+    )
+}
+
+fn free_udp_port() -> Result<u16> {
+    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Send `ping` to the host port until `pong` comes back. A datagram can be
+/// lost while the port is still being set up, or while the pod's listener
+/// starts over, so each try uses a fresh socket.
+fn udp_exchange(port: u16, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut last = String::from("no reply");
+    while Instant::now() < deadline {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.send_to(b"ping\n", ("127.0.0.1", port))?;
+        let mut reply = [0u8; 64];
+        match socket.recv_from(&mut reply) {
+            Ok((n, _)) if reply[..n].starts_with(b"pong") => return Ok(()),
+            Ok((n, _)) => last = format!("reply {:?}", String::from_utf8_lossy(&reply[..n])),
+            Err(error) => last = error.to_string(),
+        }
+    }
+    bail!("no pong on UDP 127.0.0.1:{port} within {timeout:?} (last: {last})")
 }
 
 fn sleeper_pod(name: &str) -> String {
