@@ -8,6 +8,9 @@ use futures::{SinkExt, StreamExt};
 use rusternetes_common::resources::Pod;
 use tracing::{debug, error, info};
 
+/// The v5 channel byte of a "close stream" message (`remotecommand.StreamClose`).
+const STREAM_CLOSE: u8 = 255;
+
 /// Handle WebSocket exec by proxying to the kubelet
 ///
 /// Implements the Kubernetes `v5.channel.k8s.io` (and back-compat `v4`/`v1`)
@@ -19,9 +22,9 @@ use tracing::{debug, error, info};
 ///   4 = resize (client → server, TerminalSize JSON for TTY)
 ///
 /// `v5` additionally supports a "close stream" control message: a binary
-/// frame containing only the channel byte indicates the client has finished
-/// sending on that stream. We honor this by closing stdin to the runtime
-/// so processes like `cat` exit cleanly.
+/// frame `[255, stream]` says the client has finished sending on that
+/// stream. We honor it for stdin by closing stdin to the runtime so
+/// processes like `cat` exit cleanly.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_ws_exec(
     mut socket: WebSocket,
@@ -127,8 +130,8 @@ pub async fn handle_ws_exec(
 
     // Spawn a task to drain incoming WebSocket messages and forward stdin to
     // the exec process. Without this drain, client pings/close frames stall
-    // the connection. v5 also defines a "close stream" message (just the
-    // channel byte) which we honor by dropping the writer half for stdin.
+    // the connection. v5 also defines a "close stream" message, which we
+    // honor for stdin by dropping its writer half.
     let client_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let client_closed2 = client_closed.clone();
     let exec_id = exec.id.clone();
@@ -149,7 +152,14 @@ pub async fn handle_ws_exec(
                     let payload = &data[1..];
                     // Channel 0 is stdin, channel 4 the terminal size;
                     // channels 1-3 are server→client only.
-                    if channel == 4 && tty {
+                    if channel == STREAM_CLOSE {
+                        // v5 closes a stream with [255, stream]: stdin has ended.
+                        if payload.first() == Some(&0) {
+                            if let Some(mut w) = exec_input.take() {
+                                let _ = w.shutdown().await;
+                            }
+                        }
+                    } else if channel == 4 && tty {
                         if let Some((width, height)) = terminal_size(payload) {
                             let resize = bollard::exec::ResizeExecOptions { height, width };
                             if let Err(e) = docker.resize_exec(&exec_id, resize).await {
@@ -158,7 +168,7 @@ pub async fn handle_ws_exec(
                         }
                     } else if channel == 0 {
                         if payload.is_empty() {
-                            // v5 close-stream signal for stdin
+                            // An empty stdin frame ends stdin too.
                             if let Some(mut w) = exec_input.take() {
                                 let _ = w.shutdown().await;
                             }
